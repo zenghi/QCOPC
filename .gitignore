@@ -1,5 +1,8 @@
 /target/
 /data/
+/studio-data/
+/hub-data/
+/demo-fleet-data/
 .env
 .env.*
 !.env.example

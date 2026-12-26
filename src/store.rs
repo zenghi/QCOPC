@@ -1,7 +1,10 @@
 //! One writer, one durable ledger. Only publish an in-memory change after SQLite
 //! acknowledges it. A process crash can never roll back the intent to publish
 //! after a request was sent. All external I/O is outside the transaction.
-use crate::domain::{Ledger, Validation};
+use crate::{
+    assignments::Stage,
+    domain::{Kind, Ledger, Validation},
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -9,6 +12,34 @@ use std::{
     path::Path,
     sync::Mutex,
 };
+
+// The gateway caps a rendered snapshot at 32 MiB. Admission is deliberately
+// stricter: ERP projections, workers and pending results can expand the view.
+const ADMISSION_LIMIT: usize = 16 * 1024 * 1024;
+const FULL: &str =
+    "工作台容量不足，本次新增未保存。请联系管理员备份并归档历史数据。已有任务仍可收尾或紧急暂停。";
+
+fn at_capacity(next: &Ledger, bytes: usize, limit: usize) -> bool {
+    if bytes > limit {
+        return true;
+    }
+    // Reserve output space even for paused queues. Allow up to 24 MiB with
+    // estimated results included. These are estimates, never completion caps.
+    let delegations = next
+        .assignments
+        .iter()
+        .filter(|a| a.stage != Stage::Done)
+        .count();
+    let drafts = next
+        .jobs
+        .iter()
+        .filter(|j| j.kind == Kind::Content && j.draft.is_none())
+        .count();
+    bytes
+        .saturating_add(delegations.saturating_mul(72 * 1024))
+        .saturating_add(drafts.saturating_mul(64 * 1024))
+        > limit + limit / 2
+}
 
 pub struct Store {
     inner: Mutex<(Connection, Ledger)>,
@@ -50,13 +81,128 @@ impl Store {
         f(&self.inner.lock().expect("ledger lock poisoned").1)
     }
     pub fn change<R>(&self, f: impl FnOnce(&mut Ledger) -> Validation<R>) -> Validation<R> {
+        self.change_with_limit(ADMISSION_LIMIT, f)
+    }
+    fn change_with_limit<R>(
+        &self,
+        limit: usize,
+        f: impl FnOnce(&mut Ledger) -> Validation<R>,
+    ) -> Validation<R> {
         let mut guard = self.inner.lock().expect("ledger lock poisoned");
         let mut next = guard.1.clone();
         let result = f(&mut next)?;
         let text = serde_json::to_string(&next).map_err(|_| "存储序列化失败")?;
+        // Check the prospective state under the writer lock, after the command
+        // has resolved idempotency and before persisting any side effects.
+        if (next.goals.len() > guard.1.goals.len()
+            || next.assignments.len() > guard.1.assignments.len()
+            || next.erp.starts_new_business(&guard.1.erp))
+            && at_capacity(&next, text.len(), limit)
+        {
+            return Err(FULL.into());
+        }
         guard.0.execute("INSERT INTO ledger VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])
         .map_err(|err|{eprintln!("SQLite write failed: {err}");"写入失败，本次变更未生效"})?;
         guard.1 = next;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{assignments::Brief, domain::Plan};
+    use serde_json::json;
+
+    fn plan(key: &str) -> Plan {
+        serde_json::from_value(json!({
+            "request_id":key, "title":"推广", "product":"耳机",
+            "price_cents":1000, "cost_cents":400, "margin_pct":20,
+            "stock":20, "platforms":["微博"]
+        }))
+        .unwrap()
+    }
+
+    fn brief(key: &str) -> Brief {
+        Brief {
+            request_id: key.into(),
+            title: "周报".into(),
+            kind: "文档".into(),
+            brief: "整理已给出的内容".into(),
+        }
+    }
+
+    #[test]
+    fn full_ledger_rejects_only_new_work_and_keeps_both_snapshots_consistent() {
+        let store = Store::memory().unwrap();
+        store
+            .change(|l| {
+                l.create(plan("g1"), "", &[], "")?;
+                l.assign(brief("a1"), "local")
+            })
+            .unwrap();
+        let saved = store.read(|l| serde_json::to_string(l).unwrap());
+        let limit = saved.len() - 1;
+        assert_eq!(
+            store.change_with_limit(limit, |l| l.create(plan("g2"), "", &[], "")),
+            Err(FULL.into())
+        );
+        assert_eq!(
+            store.change_with_limit(limit, |l| l.assign(brief("a2"), "local")),
+            Err(FULL.into())
+        );
+        assert_eq!(store.read(|l| serde_json::to_string(l).unwrap()), saved);
+        let raw: String = store
+            .inner
+            .lock()
+            .unwrap()
+            .0
+            .query_row("SELECT state FROM ledger WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(raw, saved);
+        store
+            .change_with_limit(limit, |l| {
+                l.create(plan("g1"), "", &[], "")?;
+                l.assign(brief("a1"), "local")
+            })
+            .unwrap();
+        store
+            .change_with_limit(limit, |l| {
+                l.paused = true;
+                l.log("", "暂停", "warn");
+                l.assignments[0].result = "成果".repeat(1000);
+                l.assignments[0].stage = Stage::Done;
+                l.jobs[0].receipt = "confirmed".into();
+                Ok(())
+            })
+            .unwrap();
+        store.read(|l| {
+            assert!(l.paused);
+            assert_eq!((l.goals.len(), l.assignments.len()), (1, 1));
+            assert_eq!(l.assignments[0].stage, Stage::Done);
+            assert_eq!(l.jobs[0].receipt, "confirmed");
+        });
+    }
+
+    #[test]
+    fn queued_outputs_use_capacity_before_they_are_generated() {
+        let store = Store::memory().unwrap();
+        let limit = 64 * 1024;
+        store
+            .change_with_limit(limit, |l| l.assign(brief("a1"), "local"))
+            .unwrap();
+        assert_eq!(
+            store.change_with_limit(limit, |l| l.create(plan("g1"), "", &[], "")),
+            Err(FULL.into())
+        );
+        store
+            .change_with_limit(limit, |l| {
+                l.assignments[0].stage = Stage::Done;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .change_with_limit(limit, |l| l.create(plan("g1"), "", &[], ""))
+            .unwrap();
     }
 }

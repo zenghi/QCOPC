@@ -1,6 +1,8 @@
 # 社交渠道桥与收件箱
 
-`qcopc-social` 是可选的本机程序，默认关闭。Telegram 和 Mastodon 支持文本或单附件实发，微信公众号只支持添加草稿。密钥、收件箱和发送记录保存在运行程序的设备上。工作台全局暂停会阻止主机派工和工作台中的同步、回复，**不能关闭独立桥的同步或自动回复**。停止渠道桥可以停止后续操作，已经发出的请求无法撤回。
+> **主机暂停默认不会关闭独立桥的后台同步或 Telegram 自动回复。** 工作台暂停后仍可查阅消息，主机停止新的派工、同步和回复。若需让 Telegram 自动回复也遵循暂停，请配置下文的 `QCO_SOCIAL_CONTROL_PORT`。独立网页仍可操作。彻底停用时请停止渠道桥，已经发出的请求无法撤回。
+
+`qcopc-social` 是可选的本机程序，默认关闭。Telegram 和 Mastodon 支持文本或单附件实发，微信公众号只支持添加草稿。密钥、收件箱和发送记录保存在运行程序的设备上。
 
 本项目仅完成回环模拟验证。未连接真实平台，无法验证你的账号权限、内容合规、平台审核、网络可达性、限流或费用。请仅配置你获准操作的账号和讨论组，确认发送范围、素材权利、隐私义务和平台规则。启用发布后，符合条件的目标会真实上线。手工回复也会真实发出。
 
@@ -88,6 +90,18 @@ export QCO_WECHAT_SECRET
 export QCO_TG_AUTO_REPLY='{"trigger":"帮助","reply":"请告诉我商品型号和你想了解的问题。"}'
 ```
 
+### 让主机暂停同时限制 Telegram 关键词回复
+
+默认保留独立运行模式。如需联动，在**渠道桥进程**启动前设置下列变量并重启。这里填主机的本地监听端口，默认 3000。渠道桥自身的监听端口是 `QCO_SOCIAL_PORT`，默认 3912。主机需同时启用下文的收件箱接入，且与渠道桥共用同一枚收件箱专用令牌。
+
+```bash
+export QCO_SOCIAL_CONTROL_PORT=3000
+```
+
+配置后，桥在每次符合条件的私信自动回复前，用 `QCO_SOCIAL_INBOX_TOKEN` 调用固定回环地址 `GET http://127.0.0.1:3000/api/inbox/permit`。检查不携带消息、聊天编号或平台密钥。只接受 HTTP 200 且正文为 `{"enabled":true}` 的批准。主机暂停、不可达、超时、令牌不匹配、重定向或响应异常时，原消息保留为待人工处理。恢复后不会补发旧消息。程序逐条检查，不缓存批准结果。
+
+**联动只限制新的 Telegram 关键词自动回复。** 已获批准或在途的请求无法撤回。即使设置联动，桥仍可同步收件，独立网页仍可人工回复和保存公众号草稿。移除该变量后重启会恢复独立模式。
+
 收件箱 API 统一使用 `Authorization: Bearer <QCO_SOCIAL_INBOX_TOKEN>`，写入请求使用 JSON。未设置该令牌时这些接口关闭。
 
 | 接口 | 用法 |
@@ -114,7 +128,7 @@ export QCO_SOCIAL_PORT=3912
 
 - 「刷新记录」只读取本机渠道桥的已有消息。「立即同步」才请求平台消息。若桥端已配置 Telegram 关键词规则，同步可能触发实际私信回复。
 - 选择「回复」后核对原消息、平台和可见范围，再按「确认发送」。每条消息仅可回复一次。结果不明时请先到平台核对。
-- 全局暂停后仍可读取本地记录，工作台不会发起新的同步或回复。**独立桥的后台同步、自动回复和独立网页不受主机暂停控制**。停止渠道桥才能一并停用。暂停前已经发出的请求无法撤回。
+- 全局暂停后仍可读取本地记录，工作台不会发起新的同步或回复。**独立桥的后台同步和独立网页仍可用。仅设置 `QCO_SOCIAL_CONTROL_PORT` 时，主机暂停才会阻止新的 Telegram 关键词自动回复**。停止渠道桥才能一并停用。暂停前已经发出的请求无法撤回。
 - 工作台只显示发送者简称和消息编号前六位。疑似含联系方式、密钥等敏感信息的正文会被隐藏，需到独立收件箱核实。筛查不能识别所有个人信息。可见正文仅供当前登录的老板查阅和回复，不进入主机账本、日报、通用委派和模型输入。主机不会转发底层聊天 ID、平台回执、平台错误正文或平台密钥。
 - 微信公众号草稿仍在独立收件箱页面操作。工作台接口没有草稿提交权限。
 
@@ -129,17 +143,31 @@ export QCO_SOCIAL_PORT=3912
 
 ## 将经营目标接到发布桥
 
-在单独终端，使用原主机数据目录启动。先暂停旧目标，避免误发。只将已配置并验证过的 Telegram 或 Mastodon 写入白名单。原 X 桥仍独立可用，主机每次配置一个发布地址。变更目标频道、账号或实例时，务必同时更换 `QCO_PUBLISH_ACCOUNT` 公开标识。主机无法识别桥后方的账号切换。
+在单独终端，使用原主机数据目录启动。先暂停旧目标，核实已发内容和回执。仅把实际配置的渠道加入白名单。以下示例同时启用两个渠道，必须将 `QCO_PUBLISH_SCOPES` 中的示例数字和域名替换成真实绑定，令牌不要放进这个 JSON。
+
+| 主机绑定示例 | 必须与桥端对应的值 |
+|---|---|
+| `"Telegram":"tg:321:-10011:-10022"` | 机器人数字 ID、频道 ID、讨论组 ID。只填机器人令牌第一个冒号前的数字。未设置 `QCO_TG_DISCUSSION_ID` 时用 `tg:321:-10011:0` |
+| `"Mastodon":"md:https://social.example.com:601"` | 实例 HTTPS 来源及 `QCO_MASTODON_ACCOUNT_ID`。来源不含末尾斜线，保留非默认端口。桥在操作前用 `verify_credentials` 核实登录用户 |
 
 ```bash
-read -rs -p '老板令牌，至少 32 位随机 ASCII ' QCO_TOKEN && echo
+read -rs -p '老板登录令牌 ' QCO_TOKEN && echo
 read -rs -p '与桥进程相同的发布桥令牌 ' QCO_PUBLISH_TOKEN && echo
 export QCO_TOKEN QCO_PUBLISH_TOKEN
 export QCO_PUBLISH_URL='http://127.0.0.1:3912/posts'
 export QCO_PUBLISH_ACCOUNT='brand-01'
 export QCO_PUBLISH_ALLOWLIST='Telegram,Mastodon'
+export QCO_PUBLISH_SCOPES='{"Telegram":"tg:321:-10011:-10022","Mastodon":"md:https://social.example.com:601"}'
 ./target/debug/qcopc
 ```
+
+只用一个渠道时，从白名单和账号映射中一起移除另一个渠道。需要 X 时，可同时配置 `QCO_X_BRIDGE_URL` 与独立的 `QCO_X_BRIDGE_TOKEN`，并在白名单和映射中加入 X。详见 [双桥配置](connectors.md)。社交渠道桥自身不接收 X 请求。
+
+**审批与迁移**　先在未授权发布的目标检查文案。实发时新建目标，勾选自动发布，核对确认框中的公开标识、实际账号、商品和排期，再批准。选用制作节点时，素材完成后不会另行审图。若需要人工逐稿或逐图审批，请保持自动发布关闭。
+
+`QCO_PUBLISH_ACCOUNT` 用作公开标识，限 48 字符。主机对默认桥地址、可选 X 专用桥地址和完整账号映射计算指纹。旧版指纹或变更后的绑定不匹配时，旧计划到执行时会保留为草稿。渠道退出白名单也会保留草稿。变更账号时一并更新公开标识和绑定，确认旧帖后再新建目标授权。单纯轮换密钥不会影响指纹。
+
+主机向桥发送唯一的 `X-QCOPC-Scope` 请求头。桥会逐字核对该值与当前渠道配置，缺少、重复或不匹配时返回 HTTP 412，不调用平台。主机遇到无法确认的回执仍会标记为待核实。
 
 主机按 [发布桥协议](connectors.md) 提交 `POST /posts`，任务 ID 与 `Idempotency-Key` 须为相同的标准小写 UUID。平台只收到 `draft.body` 和可选媒体。媒体格式为 `{"media":{"mime_type":"image/png","data_base64":"标准Base64"}}`，PNG 上限 2 MiB，MP4 上限 8 MiB。桥检查类型和文件头，不保证解码或平台兼容。Telegram 使用 [sendMessage](https://core.telegram.org/bots/api#sendmessage)、[sendPhoto](https://core.telegram.org/bots/api#sendphoto) 或 [sendVideo](https://core.telegram.org/bots/api#sendvideo)。Mastodon 使用 [媒体接口](https://docs.joinmastodon.org/methods/media/) 上传后检查处理状态，再通过 [statuses](https://docs.joinmastodon.org/methods/statuses/) 公开发帖。处理过慢时会中止，可能留下未使用的附件。
 

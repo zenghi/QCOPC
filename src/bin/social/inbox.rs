@@ -120,6 +120,42 @@ impl Bridge {
         self.db.confirm(&key, &result)?;
         Ok(result)
     }
+    // A missing opt-in retains standalone operation. Once opted in, deny on
+    // any ambiguity. No sender, message, platform credential or chat ID leaves
+    // the bridge in this permission check, and grants are never cached.
+    async fn permit_auto_reply(&self) -> bool {
+        let Some(port) = self.cfg.control_port else {
+            return true;
+        };
+        let (Some(client), Some(token)) = (&self.control_client, &self.cfg.owner) else {
+            return false;
+        };
+        let Ok(mut response) = client
+            .get(format!("http://127.0.0.1:{port}/api/inbox/permit"))
+            .bearer_auth(token)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if response.status() != StatusCode::OK {
+            return false;
+        }
+        let mut raw = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(c)) if raw.len() + c.len() <= 1024 => raw.extend_from_slice(&c),
+                Ok(None) => break,
+                _ => return false,
+            }
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Permit {
+            enabled: bool,
+        }
+        serde_json::from_slice::<Permit>(&raw).is_ok_and(|v| v.enabled)
+    }
     async fn sync_tg(&self) -> Option<Value> {
         let cfg = self.cfg.tg.as_ref()?;
         let scope = self.cfg.scope("Telegram")?;
@@ -158,6 +194,7 @@ impl Bridge {
                     && m.sent_at > self.started
                     && m.sent_at >= now() - 120
                     && m.sent_at <= now() + 5
+                    && self.permit_auto_reply().await
                     && self.db.auto_slot(&scope, &m.chat).ok()?
                 {
                     if self.answer(m, &rule.reply).await.is_ok() {

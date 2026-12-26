@@ -31,12 +31,16 @@ def test_native(directory):
                 z.extractall(tmp, filter="data")
         root = Path(tmp) / archive.name.removesuffix(suffix)
         assert not (root / "data").exists()
-        assert (root / "README.md").is_file()
+        assert not (root / "studio-data").exists()
+        for asset in ["README.md", "docs/fleet.md", "docs/studio.md", "node/qcopc_node.py",
+                      "node/local_studio.py", "node/studio.html"]:
+            assert (root / asset).is_file(), asset
         for name in ["qcopc", "qcopc-worker", "qcopc-x-bridge", "qcopc-social",
                      "qcopc-hub", "qcopc-updater", "qcopc-shopify"]:
             assert (root / (name + (".exe" if windows else ""))).is_file()
         if windows:
             assert (root / "Start-QCOPC.cmd").is_file()
+            assert (root / "Start-Studio.cmd").is_file()
         smoke.ROOT = root
         smoke.BINARY = root / ("qcopc.exe" if windows else "qcopc")
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(smoke.Smoke)

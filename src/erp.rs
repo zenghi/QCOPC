@@ -115,6 +115,32 @@ fn check_qty(qty: i64) -> Validation<()> {
 }
 
 impl Erp {
+    /// At capacity, continue replenishing SKUs needed for existing sales.
+    /// Receipts, shipping, cancellations and idempotency entries must still fit.
+    pub(crate) fn starts_new_business(&self, previous: &Self) -> bool {
+        if self.items.len() > previous.items.len() || self.orders.len() > previous.orders.len() {
+            return true;
+        }
+        self.purchases
+            .iter()
+            .skip(previous.purchases.len())
+            .any(|purchase| {
+                let sku = &purchase.sku;
+                let Some(item) = previous.items.get(sku) else {
+                    return true;
+                };
+                let waiting: i64 = previous
+                    .orders
+                    .iter()
+                    .filter(|order| order.status == Status::Waiting)
+                    .flat_map(|order| &order.lines)
+                    .filter(|line| line.sku == *sku)
+                    .map(|line| line.qty)
+                    .sum();
+                waiting <= item.on_hand - item.reserved + previous.incoming(sku)
+            })
+    }
+
     fn item(&self, sku: &str) -> Validation<&Item> {
         self.items
             .get(sku)

@@ -667,7 +667,7 @@ document.addEventListener('click',event=>{
       const status=$('#stopResult');
       el.disabled=true;
       request('emergency-pause',{}).then(data=>{
-        if(!data.paused)throw Error('急停结果不明，请核实主机状态。');
+        if(data?.paused!==true)throw Error('急停结果不明，请核实主机状态。');
         status.textContent='主机已确认暂停新派工。';
       }).catch(e=>{status.textContent=e.message;el.disabled=false});
       break;

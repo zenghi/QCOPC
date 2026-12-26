@@ -1,5 +1,5 @@
 # QCOPC API
-同源 /api 路径，Bearer token 仅在服务端设置 QCO_TOKEN 时需要，否则仅本机免登录。POST 必须 JSON。错误是非 2xx {"error":"中文说明"}。成功 POST 返回完整 GET /api/state 形状。时间用 Unix 秒，价格整数分，margin_pct 整数百分数。GET /api/state 每 2 秒左右。以下为结构示例，初始为空。ID 都是字符串，最新目标、事件排在前，任务按生成顺序。web/ 静态文件任意命名，CSP 支持本地资源、inline style 及 data:image，不支持内联脚本。
+同源 `/api` 路径，老板接口通过 `Authorization: Bearer <QCO_TOKEN>` 认证。仅独占回环地址且未设置令牌时允许本机免登录。节点、收件箱许可和订单导入使用各自令牌。POST 使用 JSON。客户端应先检查 HTTP 状态码，错误响应可带 `error` 字段。多数老板操作成功后返回 `GET /api/state` 的完整快照，专用接口另有返回值。时间用 Unix 秒，价格整数分，margin_pct 整数百分数。GET /api/state 每 2 秒左右。以下为结构示例，初始为空。ID 都是字符串，最新目标、事件排在前，任务按生成顺序。web/ 静态文件任意命名，CSP 支持本地资源、inline style 及 data:image，不支持内联脚本。
 ```json
 {
  "paused":false,"platforms":["小红书","抖音"],"models":[],"publishable":[],"workers":[],
@@ -24,4 +24,22 @@
 - `POST /api/assignments` 代表允许将这项任务的资料和中间稿发给已配置的模型。示例请求为 `{"kind":"文档","title":"出库清单","brief":"说明拣货、核对和出现数量差异时的处理方法。","request_id":"example-01"}`。类别为开发、调研、文档或运营。标题限制 1 至 80 字，任务要求限制 1 至 8000 字。同一请求标识和相同参数可安全重试。
 - `POST /api/assignments/{id}/pause` 接受 `{"paused":true}` 或 `{"paused":false}`，全局暂停同样有效。已发出的调用可能完成。仅在 `blocked` 时可向 `POST /api/assignments/{id}/retry` 发送 `{}`。该操作重新授权当前模型配置，并从中断步骤继续。
 - 正常阶段为 `planning → writing → reviewing → done`。第一次未通过时自动进入 `revising → reviewing`。仍未通过、所有模型不可用、模型配置改变或连续中断时转 `blocked`。文字结果保留在 `result`，未完成的结果仍是草稿。主机重启后会从持久化步骤接续，在途调用可能再次计费。
-- 工作节点 API 唯独使用独立的节点令牌，返回精简的任务或确认结果，详见[工作节点](docs/worker.md)。
+- 轻量模板工作节点 API 使用独立的节点令牌，返回精简的任务或确认结果，详见[工作节点](docs/worker.md)。
+
+## v0.2 扩展
+
+| 请求 | 约定 |
+| --- | --- |
+| `GET /api/state` | 新增 `fleet.nodes` 和 `fleet.tasks`、`erp`、`inbox`、`publish_scopes`。节点令牌、任务执行权、消息原文和素材文件不在其中 |
+| `POST /api/emergency-pause` | 老板发送 `{}` 仅暂停主机派工，返回 `{"paused":true}`。企业网关允许有效身份在订阅失效时急停，不返回快照 |
+| `POST /api/fleet/upload` | 老板提交 `{"data_base64":"…"}`，PNG 最大 2 MiB，返回 `{"id":"…"}` 用于商品原图 |
+| `POST /api/goals` | 可传 `node_copy` 布尔值，与 `use_models` 互斥。可选 `creative` 为 `poster`、`video`、`ai_poster`、`ai_video` 或空字符串。非 AI 背景可配 `source_id`。使用节点必须带唯一 `request_id` |
+| `POST /api/node/claim` | 设备专属令牌，传 `{"capabilities":["poster"]}`，返回 `{"task":null}` 或任务，执行权 180 秒 |
+| `POST /api/node/finish` | 同一节点提交 `id`、`lease`，另附 `draft`、`data_base64` 或 `failed:true`。返回 `{"ok":true}` 表示已收件，质检状态另查快照 |
+| `POST /api/fleet/nodes/{name}` | 老板发送 `{"enabled":false}` 撤销正在执行的任务并停用该设备，传 true 恢复 |
+| `POST /api/fleet/retry/{id}` | 老板发送 `{}` 重新制作受阻素材，原有实发授权仍有效 |
+| `GET /api/fleet/assets/{id}` | 老板按制作任务 ID 读取已校验的成品，返回 PNG 或 MP4 文件 |
+| `GET /api/inbox`、`GET /api/inbox/page/{n}` | 老板查看消息，页号从 0 起。同步用 `POST /api/inbox/sync` 发送 `{}`，回复用 `POST /api/inbox/{id}/reply` 发送 `{"text":"…"}` |
+| `GET /api/inbox/permit` | 本机社交桥使用独立收件箱令牌查询主机自动回复许可，返回 `{"enabled":true}` 或 `{"enabled":false}`。企业前端网关不转发此端点 |
+
+发布前展示 `publish_scopes` 并原样回传当前 `publish_target`，账号、接口和授权范围参与绑定。参见[发布桥](docs/connectors.md)、[多机调度](docs/fleet.md)、[收件箱](docs/social.md)、[ERP 接口](docs/erp.md)和[订阅网关](docs/hub.md)。

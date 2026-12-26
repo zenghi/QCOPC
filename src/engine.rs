@@ -428,7 +428,8 @@ impl Engine {
                     Err(message) => {
                         return self.store.change(|l| {
                             let j = owned(l, &job)?;
-                            j.transition(Status::Blocked, message.clone());
+                            j.transition(Status::Scheduled, "素材校验失败，等待重新制作");
+                            l.fleet.block_output(&job.goal_id, &message);
                             l.log(&job.goal_id, message, "warn");
                             Ok(())
                         })

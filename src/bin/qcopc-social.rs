@@ -43,6 +43,7 @@ struct Bridge {
     cfg: Config,
     db: Store,
     client: Client,
+    control_client: Option<Client>,
     sync_lock: tokio::sync::Mutex<()>,
     last_sync: tokio::sync::RwLock<Value>,
     started: i64,
@@ -190,10 +191,24 @@ async fn serve() -> Result<()> {
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(12))
         .build()?;
+    // A separate client keeps HTTPS-only enforcement on the provider transport.
+    let control_client = if cfg.control_port.is_some() {
+        Some(
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(2))
+                .build()?,
+        )
+    } else {
+        None
+    };
     let bridge = Arc::new(Bridge {
         cfg,
         db,
         client,
+        control_client,
         sync_lock: Default::default(),
         last_sync: Default::default(),
         started: now(),

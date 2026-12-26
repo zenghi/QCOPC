@@ -84,6 +84,8 @@ class Fleet(unittest.TestCase):
 
     def start(self):
         regs=[{"name":n,"key_env":"QCO_NODE_KEY_"+n.upper(),"capabilities":caps} for n,caps in self.regs.items()]
+        for reg in regs:
+            if reg["name"] in getattr(self,"limits",{}):reg["daily_limit"]=self.limits[reg["name"]]
         keys={r["key_env"]:self.keys[r["name"]] for r in regs}
         env=dict(self.env,**keys,QCO_BIND="127.0.0.1:0",QCO_TOKEN=self.keys["owner"],
                  QCO_DATA_DIR=self.tmp.name,QCO_NODES=json.dumps(regs),
@@ -177,6 +179,60 @@ class Fleet(unittest.TestCase):
         self.assertEqual(state["fleet"]["tasks"][0]["state"],"fallback")
         self.assertIn("本地模板",state["jobs"][-1]["model"])
         self.assertGreater(next(n for n in state["fleet"]["nodes"] if n["name"]=="b")["score"]["cooldown"],time.time())
+
+    def test_daily_budget_follows_node_across_restarts_and_routes_elsewhere(self):
+        stop(self.srv)
+        self.limits={"a":1}
+        self.start()
+        self.call('/goals',smoke.plan(node_copy=True,platforms=["微博","抖音"]))
+        task=self.claim("a")
+        self.call('/node/finish',dict(id=task['id'],lease=task['lease'],failed=True),'a')
+        stop(self.srv)
+        self.start()
+        self.assertIsNone(self.claim("a"))
+        s=next(n for n in self.call('/state')['fleet']['nodes'] if n["name"]=="a")
+        self.assertEqual((s["daily_limit"],s["today"]),(1,1))
+        self.assertIsNotNone(self.claim("b"))
+
+    def test_bad_source_or_price_never_reaches_node(self):
+        raw=base64.b64encode(png()).decode()
+        source=self.call('/fleet/upload',{"data_base64":raw})["id"]
+        p=smoke.plan(platforms=["Telegram"],creative="poster",source_id=source)
+        self.call('/goals',dict(p,selling_points="清仓价 ¥1"),status=400)
+        self.call('/goals',p)
+        (self.folder/"assets"/("in-"+source)).write_bytes(b"altered")
+        self.assertIsNone(self.claim("studio"))
+        task,=self.call('/state')['fleet']['tasks']
+        self.assertEqual((task["state"],task["attempts"]),("blocked",0))
+        self.assertFalse(self.posts)
+
+    def test_corrupt_assets_block_and_recover_without_sending(self):
+        raw=base64.b64encode(png()).decode()
+        p=smoke.plan(platforms=["Telegram"],creative="ai_poster",auto_publish=True,publish_target=self.target)
+        self.call('/goals',p)
+        def finish(name):
+            t=self.claim(name)
+            self.assertIsNotNone(t)
+            self.call('/node/finish',dict(id=t["id"],lease=t["lease"],data_base64=raw),name)
+            return next(w for w in self.call('/state')['fleet']['tasks'] if w["id"]==t["id"])
+        original=finish('gpu')
+        (self.folder/"assets"/original['asset']).write_bytes(b"altered")
+        self.assertIsNone(self.claim("studio"))
+        self.call('/fleet/retry/'+original['id'],{})
+        finish('gpu')
+        task=self.claim('studio')
+        self.assertEqual(task['source_base64'],raw)
+        self.call('/pause',{'paused':True})
+        self.call('/node/finish',dict(id=task['id'],lease=task['lease'],data_base64=raw),'studio')
+        output=self.call('/state')['fleet']['tasks'][1]
+        (self.folder/"assets"/output['asset']).write_bytes(b"altered")
+        self.call('/pause',{'paused':False})
+        self.wait(lambda s:s["fleet"]["tasks"][1]["state"]=="blocked")
+        self.assertFalse(self.posts)
+        self.call('/fleet/retry/'+output['id'],{})
+        finish('studio')
+        self.wait(lambda s:s['jobs'][-1]['status']=='published')
+        self.assertEqual(len(self.posts),1)
 
     def test_two_nodes_and_publishing_gate(self):
         request=smoke.plan(platforms=["Telegram"],creative="poster",node_copy=True,auto_publish=True,publish_target=self.target)

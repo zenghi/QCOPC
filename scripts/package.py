@@ -17,14 +17,15 @@ def package(target, system, arch, dest):
     folder = f"QCOPC-{system}-{arch}"
     output = dest / (folder + (".zip" if windows else ".tar.gz"))
     files = {name: ROOT / name for name in ("README.md", "CONTRACT.md")}
-    for name in ("qcopc_node.py", "studio.html"):
+    for name in ("qcopc_node.py", "studio.html", "local_studio.py"):
         files["node/" + name] = ROOT / "node" / name
-    for name in ("hub.md", "update.md", "erp.md", "shopify.md", "social.md", "x.md", "connectors.md", "worker.md", "agents.png", "overview.png", "media.png", "mobile.png"):
+    for name in ("studio.md", "fleet.md", "nodes.png", "hub.md", "update.md", "erp.md", "shopify.md", "social.md", "x.md", "connectors.md", "worker.md", "agents.png", "overview.png", "media.png", "mobile.png"):
         files["docs/" + name] = ROOT / "docs" / name
     executables = [name + (".exe" if windows else "") for name in BINS]
     files.update({name: target / name for name in executables})
     if windows:
         files["Start-QCOPC.cmd"] = ROOT / "Start-QCOPC.cmd"
+        files["Start-Studio.cmd"] = ROOT / "Start-Studio.cmd"
     for path in files.values():
         if not path.is_file() or path.is_symlink():
             raise FileNotFoundError(path)

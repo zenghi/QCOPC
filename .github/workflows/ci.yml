@@ -33,11 +33,22 @@ jobs:
           python3 tests/assignments.py
           python3 tests/fleet.py
           python3 tests/erp.py
+          python3 tests/capacity.py
           python3 tests/shopify.py
           python3 tests/hub.py
           python3 tests/update.py
           python3 tests/social.py
           python3 tests/inbox.py
+      - name: Exercise mobile UI, one-machine startup and real offline rendering
+        run: |
+          python3 -m pip install playwright==1.56.0
+          python3 -m playwright install --with-deps chromium
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+          python3 tests/browser.py
+          python3 tests/emergency_browser.py
+          python3 tests/studio.py
+          python3 tests/fleet_browser.py
+          QCO_TEST_MEDIA=1 python3 tests/fleet.py
 
   packages:
     if: github.event_name != 'pull_request'

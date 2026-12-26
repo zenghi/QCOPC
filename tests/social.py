@@ -68,6 +68,8 @@ class Provider(BaseHTTPRequestHandler):
             self.server.errors.append(type(error).__name__)
             code, response = 500, {}
         self.send_response(code)
+        if code == 302:
+            self.send_header('Location', '/unexpected')
         self.end_headers()
         self.wfile.write(json.dumps(response).encode())
 
@@ -81,6 +83,9 @@ class Provider(BaseHTTPRequestHandler):
         server = self.server
         server.calls.append(endpoint)
         assert POST.encode() not in data and OWNER.encode() not in data
+        if url.path == '/api/inbox/permit':
+            assert auth == 'Bearer ' + OWNER and self.command == 'GET' and not data and not url.query
+            return server.permit
         if url.path.startswith('/bot' + BOT + '/'):
             assert not auth and self.command == 'POST'
             if endpoint == 'getUpdates':
@@ -315,6 +320,43 @@ class Social(unittest.TestCase):
         self.api('/sync', {})
         self.api('/sync', {})
         self.assertEqual(p.calls.count('sendMessage'), 1)
+
+    def test_auto_reply_permit(self):
+        p = self.provider
+        self.start(QCO_SOCIAL_CONTROL_PORT=str(p.server_port),
+                   QCO_TG_AUTO_REPLY=json.dumps(dict(trigger='帮助', reply='请告知具体型号')))
+        time.sleep(1.1)
+        decisions = [(200, {'enabled':False}), (401, {'enabled':True}),
+                     (302, {'enabled':True}), (200, {'enabled':'true'}),
+                     (200, {'enabled':True,'extra':True}), (200, {'enabled':True})]
+        for i, permit in enumerate(decisions):
+            p.permit = permit
+            p.batch = [message(70+i, text='帮助')]
+            self.api('/sync', {})
+            self.assertEqual(p.calls.count('permit'), i+1)
+            self.assertEqual(p.calls.count('sendMessage'), int(i==len(decisions)-1))
+        items = [m for m in self.api('/inbox')['items'] if m['platform']=='Telegram']
+        self.assertEqual(sum(m['reply_status']=='open' for m in items), len(decisions)-1)
+        self.assertNotIn('unexpected', p.calls)
+        # A withheld auto-answer can still be handled explicitly by the owner.
+        entry = next(m for m in items if m['reply_status']=='open')
+        self.api('/inbox/'+entry['id']+'/reply', {'text':'人工回复'})
+        self.assertEqual(p.calls.count('sendMessage'), 2)
+        self.assertEqual(p.calls.count('permit'), len(decisions))
+
+    def test_control_offline_never_replies(self):
+        import socket
+        with socket.socket() as offline:
+            offline.bind((LOCAL, 0))
+            self.start(QCO_SOCIAL_CONTROL_PORT=str(offline.getsockname()[1]),
+                       QCO_TG_AUTO_REPLY=json.dumps(dict(trigger='帮助', reply='说明')))
+            time.sleep(1.1)
+            self.provider.batch = [message(61, text='帮助')]
+            result = self.api('/sync', {})
+            self.assertEqual(result['Telegram']['answered'], 0)
+            self.assertNotIn('sendMessage', self.provider.calls)
+            entries = self.api('/inbox')['items']
+            self.assertTrue(any(m['platform']=='Telegram' and m['reply_status']=='open' for m in entries))
 
     def test_wechat_draft(self):
         self.start()

@@ -31,10 +31,13 @@ const MAX_TRIES: u8 = 3;
 struct Registration {
     name: String,
     key_env: String,
+    #[serde(default)]
+    daily_limit: Option<u32>,
     capabilities: Vec<String>,
 }
 #[derive(Clone)]
 struct Grant {
+    daily_limit: Option<u32>,
     token: String,
     caps: Vec<String>,
 }
@@ -47,6 +50,7 @@ struct Presence {
 pub struct Fleet {
     grants: BTreeMap<String, Grant>,
     live: Arc<Mutex<BTreeMap<String, Presence>>>,
+    missing_since: Arc<Mutex<BTreeMap<String, i64>>>,
     dir: PathBuf,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -62,6 +66,26 @@ struct Score {
     cooldown: i64,
     disabled: bool,
     last_success: i64,
+    #[serde(default)]
+    day: i64,
+    #[serde(default)]
+    taken: u32,
+}
+impl Score {
+    fn today(&self, t: i64) -> u32 {
+        if self.day == t / 86400 {
+            self.taken
+        } else {
+            0
+        }
+    }
+    fn spent(&self, t: i64, limit: Option<u32>) -> bool {
+        limit.is_some_and(|n| self.today(t) >= n)
+    }
+    fn charge(&mut self, t: i64) {
+        self.taken = self.today(t).saturating_add(1);
+        self.day = t / 86400;
+    }
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Work {
@@ -122,6 +146,20 @@ impl Pool {
         self.tasks.iter().find(|w| {
             w.goal == gid && matches!(w.cap.as_str(), "poster" | "video") && w.state == "done"
         })
+    }
+    fn invalidate(&mut self, index: usize, detail: &str) {
+        let w = &mut self.tasks[index];
+        w.asset.clear();
+        w.hash.clear();
+        w.size = 0;
+        w.transition("blocked", detail);
+    }
+    pub fn block_output(&mut self, gid: &str, detail: &str) {
+        if let Some(i) = self.tasks.iter().position(|w| {
+            w.goal == gid && matches!(w.cap.as_str(), "poster" | "video") && w.state == "done"
+        }) {
+            self.invalidate(i, detail);
+        }
     }
     pub fn media_ready(&self, gid: &str, p: &Plan) -> bool {
         p.creative.is_empty() || self.final_asset(gid).is_some()
@@ -196,9 +234,14 @@ impl Fleet {
                 "节点令牌须至少 32 个随机 ASCII 字符"
             );
             bridges.reserve_node_secret(&token)?;
+            ensure!(
+                r.daily_limit != Some(0),
+                "节点每日上限至少为 1，不限次数时省略 daily_limit"
+            );
             pool.grants.insert(
                 r.name,
                 Grant {
+                    daily_limit: r.daily_limit,
                     token,
                     caps: r.capabilities,
                 },
@@ -254,15 +297,54 @@ impl Fleet {
         }
         Ok(())
     }
+    // Count only continuous absence. Don't expire a healthy backlog when
+    // all suitable machines are busy, an input is pending or dispatch is paused.
+    fn stalled(&self, l: &Ledger, t: i64) -> Vec<usize> {
+        let live = self.live.lock().unwrap();
+        let mut missing = self.missing_since.lock().unwrap();
+        let mut delayed = Vec::new();
+        let mut next = BTreeMap::new();
+        if !l.paused {
+            let available: BTreeSet<&str> = live
+                .iter()
+                .filter(|(name, p)| {
+                    !l.fleet.stats.get(*name).is_some_and(|s| {
+                        s.disabled || s.spent(t, self.grants.get(*name).and_then(|g| g.daily_limit))
+                    }) && (t - p.at <= 18
+                        || l.fleet
+                            .tasks
+                            .iter()
+                            .any(|w| w.running() && &w.node == *name && w.expires > t))
+                })
+                .flat_map(|(_, p)| p.caps.iter().map(String::as_str))
+                .collect();
+            for (i, w) in l.fleet.tasks.iter().enumerate() {
+                if w.state == "queued"
+                    && !available.contains(w.cap.as_str())
+                    && l.fleet.ready(w)
+                    && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
+                {
+                    let since = missing.get(&w.id).copied().unwrap_or(t).max(w.updated_at);
+                    next.insert(w.id.clone(), since);
+                    if t - since >= 180 {
+                        delayed.push(i)
+                    }
+                }
+            }
+        }
+        *missing = next;
+        delayed
+    }
     pub fn snapshot(&self, l: &Ledger) -> Value {
         let t = now();
         let live = self.live.lock().unwrap();
+        let missing = self.missing_since.lock().unwrap();
         let nodes:Vec<_>=self.grants.iter().map(|(n,g)|{
             let p=live.get(n).cloned().unwrap_or_default();
             let score=l.fleet.stats.get(n).cloned().unwrap_or_default();
             let current=l.fleet.tasks.iter().find(|w|w.node==*n&&w.running());
             json!({"name":n,"last_seen":p.at,"online":t-p.at<=18||current.is_some(),"capabilities":g.caps,"active_caps":p.caps,
-            "score":score,"working":current.map(|w|w.cap.as_str())})
+            "today":score.today(t),"daily_limit":g.daily_limit,"score":score,"working":current.map(|w|w.cap.as_str())})
         }).collect();
         let tasks: Vec<_> = l
             .fleet
@@ -271,7 +353,11 @@ impl Fleet {
             .map(|w| {
                 let mut v = json!(w);
                 v.as_object_mut().unwrap().remove("lease");
-                if w.state == "queued" && l.fleet.ready(w) && t - w.updated_at >= 30 {
+                if !l.paused
+                    && w.state == "queued"
+                    && missing.get(&w.id).is_some_and(|since| t - since >= 30)
+                    && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
+                {
                     v["detail"] = json!("等待可用节点，请检查对应工具或暂停状态");
                     v["waiting"] = json!(true);
                 }
@@ -325,7 +411,10 @@ impl Fleet {
                     .filter(|(n, p)| !busy.contains(n) && t - p.at <= 8 && p.caps.contains(&w.cap))
                     .filter_map(|(n, _)| {
                         let score = l.fleet.stats.get(n).cloned().unwrap_or_default();
-                        if score.disabled || score.cooldown > t {
+                        if score.disabled
+                            || score.cooldown > t
+                            || score.spent(t, self.grants[n].daily_limit)
+                        {
                             return None;
                         }
                         let prior_fail = w.attempts > 0 && &w.node == n;
@@ -381,44 +470,69 @@ impl Engine {
         if !self.store.read(|l| self.fleet.pick(l, n).is_some()) {
             return Ok(json!({"task":null}));
         }
-        let mut v=self.store.change(|l|{
-            let Some(i)=self.fleet.pick(l,n) else {return Ok(json!({"task":null}))};
+        self.store.change(|l| {
+            let Some(i)=self.fleet.pick(l,n) else { return Ok(json!({"task":null})) };
             let w=&l.fleet.tasks[i];
             let g=l.goals.iter().find(|g|g.id==w.goal).ok_or("找不到目标")?;
             let p=&g.plan;
             let platform=l.jobs.iter().find(|j|j.id==w.job).map(|j|j.platform.clone());
-            let source=if w.cap=="copy"||w.cap=="illustrate"{String::new()}else if w.requires.is_empty(){p.source_id.clone()}else{
-                l.fleet.tasks.iter().find(|item|item.id==w.requires).ok_or("素材依赖丢失")?.asset.clone()
-            };
+            // Validate parent bytes before granting a lease. A corrupt input must
+            // block the parent instead of penalizing the next production node.
+            let mut source = None;
+            if matches!(w.cap.as_str(), "poster" | "video") {
+                let parent = if w.requires.is_empty() { None } else {
+                    Some(l.fleet.tasks.iter().position(|item|item.id==w.requires).ok_or("素材依赖丢失")?)
+                };
+                let bytes = if let Some(k) = parent {
+                    Some(self.fleet.verified(&l.fleet.tasks[k]))
+                } else if !p.source_id.is_empty() {
+                    Some(self.fleet.read_input(&p.source_id))
+                } else { None };
+                match bytes {
+                    Some(Ok(data))=>source=Some(media::encode(&data)),
+                    Some(Err(_))=>{
+                        let why= if parent.is_some() {"AI 配图缺失或校验失败，请重试制作"} else {"商品原图缺失或校验失败，请恢复原文件后重试"};
+                        let gid=w.goal.clone();
+                        l.fleet.invalidate(parent.unwrap_or(i), why);
+                        l.log(&gid,why,"warn");
+                        return Ok(json!({"task":null}));
+                    }
+                    None=>{}
+                }
+            }
             let w=&mut l.fleet.tasks[i];
+            // Reserve once in the same durable write as the lease. Failed,
+            // abandoned or revoked work can already have cost money.
+            l.fleet.stats.entry(n.into()).or_default().charge(now());
             w.attempts+=1;
             w.transition("running","节点执行中");
             w.node=n.to_string();w.lease=id();w.expires=now()+180;
             let seed=platform.as_ref().map(|channel|content::generate(channel,&p.product,&p.selling_points,&p.audience,p.price_cents));
-            Ok(json!({"task":{"id":w.id,"lease":w.lease,"capability":w.cap,"platform":platform,"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"draft":seed,"ai":p.creative.starts_with("ai_"),"source":source}}))
-        })?;
-        if let Some(t) = v.get_mut("task").and_then(Value::as_object_mut) {
-            if let Some(source) = t
-                .remove("source")
-                .and_then(|s| s.as_str().map(str::to_owned))
-                .filter(|s| !s.is_empty())
-            {
-                let data = if let Some(key) = source.strip_prefix("out-") {
-                    self.fleet.read_asset(key, "poster")?
-                } else {
-                    self.fleet.read_input(&source)?
-                };
-                t.insert("source_base64".into(), json!(media::encode(&data)));
-            }
-        }
-        Ok(v)
+            let mut task=json!({"id":w.id,"lease":w.lease,"capability":w.cap,"platform":platform,"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"draft":seed,"ai":p.creative.starts_with("ai_")});
+            if let Some(b64)=source{task["source_base64"]=json!(b64);}
+            Ok(json!({"task":task}))
+        })
     }
     pub fn recover_fleet(&self, startup: bool) -> Validation<()> {
-        let expire = |w: &Work| w.running() && (startup || w.expires <= now());
-        if !self.store.read(|l| l.fleet.tasks.iter().any(expire)) {
+        let t = now();
+        let expire = |w: &Work| w.running() && (startup || w.expires <= t);
+        if !self
+            .store
+            .read(|l| !self.fleet.stalled(l, t).is_empty() || l.fleet.tasks.iter().any(expire))
+        {
             return Ok(());
         }
         self.store.change(|l| {
+            for i in self.fleet.stalled(l, t) {
+                let w = &mut l.fleet.tasks[i];
+                if w.cap == "copy" {
+                    w.transition("fallback", "180 秒无可用节点，已切回主机模板")
+                } else {
+                    w.transition("blocked", "180 秒无可用节点，请检查设备后重试")
+                }
+                let (gid, note) = (w.goal.clone(), format!("{} · {}", label(&w.cap), w.detail));
+                l.log(&gid, note, "warn");
+            }
             let indices: Vec<_> = l
                 .fleet
                 .tasks
@@ -515,6 +629,10 @@ fn failure(l: &mut Ledger, i: usize, why: &str) {
     let stats = l.fleet.stats.entry(w.node.clone()).or_default();
     stats.failed += 1;
     stats.streak = stats.streak.saturating_add(1);
+    if stats.streak >= 5 {
+        stats.disabled = true;
+    }
+    let retired = stats.disabled;
     if stats.streak >= 2 {
         stats.cooldown = now() + 60;
     }
@@ -526,7 +644,12 @@ fn failure(l: &mut Ledger, i: usize, why: &str) {
         w.transition("blocked", "多次失败，已停止调用。检查节点后可重试")
     }
     let gid = w.goal.clone();
-    let note = format!("{} · {why} · {}", w.node, w.detail);
+    let suffix = if retired {
+        " · 连续失败 5 次，已停用该节点"
+    } else {
+        ""
+    };
+    let note = format!("{} · {why} · {}{suffix}", w.node, w.detail);
     l.log(&gid, note, "warn");
 }
 
@@ -640,4 +763,55 @@ pub fn routes() -> Router<Engine> {
             }),
         )
         .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quarantine_repeated_failures_and_reset_quota_at_midnight() {
+        let mut ledger = Ledger::default();
+        for _ in 0..5 {
+            let mut w = Work::new("g", "copy", "j", "");
+            w.node = "test".into();
+            ledger.fleet.tasks.push(w);
+            let i = ledger.fleet.tasks.len() - 1;
+            failure(&mut ledger, i, "error");
+        }
+        let score = ledger.fleet.stats.get_mut("test").unwrap();
+        assert!(score.disabled);
+        score.charge(86399);
+        assert!(score.spent(86399, Some(1)));
+        assert!(!score.spent(86400, Some(1)));
+        assert!(!score.spent(86399, None));
+        score.charge(86400);
+        assert_eq!(score.today(86400), 1);
+    }
+    #[test]
+    fn only_expire_continuous_unavailability_of_ready_tasks() {
+        let pool = Fleet::default();
+        let mut l = Ledger::default();
+        let plan=serde_json::from_value(json!({"title":"推荐","product":"手表","price_cents":900,"cost_cents":200,"margin_pct":10,"stock":50,"platforms":["微博"],"node_copy":true,"creative":"ai_video","request_id":"example"})).unwrap();
+        l.create(plan, "", &[], "").unwrap();
+        let start = now();
+        assert!(pool.stalled(&l, start).is_empty());
+        // The video is still waiting for its AI background.
+        assert_eq!(pool.stalled(&l, start + 180), vec![0, 2]);
+        l.paused = true;
+        assert!(pool.stalled(&l, start + 190).is_empty());
+        l.paused = false;
+        assert!(pool.stalled(&l, start + 999).is_empty());
+        pool.live.lock().unwrap().insert(
+            "writer".into(),
+            Presence {
+                at: start + 1179,
+                caps: vec!["copy".into()],
+            },
+        );
+        assert_eq!(pool.stalled(&l, start + 1179), vec![0]);
+        l.goals[0].paused = true;
+        assert!(pool.stalled(&l, start + 1180).is_empty());
+        l.goals[0].paused = false;
+        assert!(pool.stalled(&l, start + 2000).is_empty());
+    }
 }

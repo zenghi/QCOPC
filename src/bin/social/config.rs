@@ -36,6 +36,7 @@ pub struct Config {
     pub tg: Option<Telegram>,
     pub masto: Option<Mastodon>,
     pub interval: Option<u64>,
+    pub control_port: Option<u16>,
     pub rule: Option<Rule>,
     #[cfg(test)]
     pub mock: String,
@@ -144,6 +145,15 @@ impl Config {
             tg.is_some() || masto.is_some() || wechat.is_some(),
             "请配置 Telegram、Mastodon 或微信公众号渠道"
         );
+        let control_port = read("QCO_SOCIAL_CONTROL_PORT")?
+            .map(|s| s.parse::<u16>())
+            .transpose()?;
+        if let Some(port) = control_port {
+            ensure!(
+                owner.is_some() && port > 0,
+                "联动暂停需要收件箱令牌与有效的主机端口"
+            );
+        }
         let interval = read("QCO_SOCIAL_SYNC_SECONDS")?
             .map(|s| s.parse::<u64>())
             .transpose()?;
@@ -178,6 +188,7 @@ impl Config {
             masto,
             wechat,
             interval,
+            control_port,
             rule,
             #[cfg(test)]
             mock: format!(

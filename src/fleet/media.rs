@@ -92,13 +92,18 @@ fn decode(cap: &str, b64: &str) -> Validation<Vec<u8>> {
 }
 impl Fleet {
     fn save(&self, prefix: &str, bytes: &[u8]) -> Validation<String> {
-        let key = id();
+        let key = if prefix == "in-" { hash(bytes) } else { id() };
         fs::create_dir_all(&self.dir).map_err(|_| "无法打开素材目录")?;
         fs::write(self.dir.join(format!("{prefix}{key}")), bytes).map_err(|_| "素材保存失败")?;
         Ok(key)
     }
     fn read(&self, prefix: &str, key: &str, cap: &str) -> Validation<Vec<u8>> {
-        if uuid::Uuid::parse_str(key).is_err() || key.len() != 36 {
+        let valid = if prefix == "in-" {
+            key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())
+        } else {
+            key.len() == 36 && uuid::Uuid::parse_str(key).is_ok()
+        };
+        if !valid {
             return Err("素材标识无效".into());
         }
         let path = self.dir.join(format!("{prefix}{key}"));
@@ -108,7 +113,11 @@ impl Fleet {
         fs::read(path).map_err(|_| "素材读取失败".into())
     }
     pub(super) fn read_input(&self, key: &str) -> Validation<Vec<u8>> {
-        self.read("in-", key, "poster")
+        let data = self.read("in-", key, "poster")?;
+        if hash(&data) != key {
+            return Err("商品实拍校验失败".into());
+        }
+        Ok(data)
     }
     pub(super) fn read_asset(&self, key: &str, cap: &str) -> Validation<Vec<u8>> {
         self.read("out-", key, cap)
@@ -118,7 +127,7 @@ impl Fleet {
         let key = self.save("out-", &data)?;
         Ok((format!("out-{key}"), data.len(), hash(&data)))
     }
-    fn verified(&self, w: &Work) -> Validation<Vec<u8>> {
+    pub(super) fn verified(&self, w: &Work) -> Validation<Vec<u8>> {
         let data = self.read_asset(w.asset.strip_prefix("out-").ok_or("没有素材")?, &w.cap)?;
         if hash(&data) != w.hash {
             return Err("素材校验失败，已停止发送".into());
