@@ -59,6 +59,8 @@ class Bridge(BaseHTTPRequestHandler):
         elif self.path == SECOND:
             prompt = json.loads(data["messages"][1]["content"])
             body = GOOD_TEXT if prompt["platform"] == "微博" else BAD_TEXT
+            if prompt["product"] == "changed-price":
+                body = "新品 ¥1"
             draft = {**prompt["draft"], "body": body}
             reply = {"choices": [{"message": {"content": json.dumps(draft)}}]}
         else:
@@ -123,7 +125,7 @@ class BridgeTest(unittest.TestCase):
             if path.is_file():
                 self.assertFalse(self.has_secret(path.read_bytes()), "Credential persisted on disk")
 
-    def start(self, channels=CHANNELS):
+    def start(self, channels=CHANNELS, account="brand-01"):
         env = {k: v for k, v in os.environ.items() if not k.startswith("QCO_")}
         models = [
             {"label": "主模型", "base_url": self.base + "/primary/v1",
@@ -135,7 +137,7 @@ class BridgeTest(unittest.TestCase):
                    QCO_TOKEN=self.keys["owner"], QCO_MODELS=json.dumps(models),
                    QCO_FIRST_KEY=self.keys[FIRST], QCO_SECOND_KEY=self.keys[SECOND],
                    QCO_PUBLISH_TOKEN=self.keys[PUBLISH], QCO_PUBLISH_URL=self.base + PUBLISH,
-                   QCO_PUBLISH_ALLOWLIST=",".join(channels))
+                   QCO_PUBLISH_ALLOWLIST=",".join(channels), QCO_PUBLISH_ACCOUNT=account)
         # Bind port 0 in the child to avoid reserving and releasing a port before startup.
         with self.log.open("ab") as log:
             offset = log.tell()
@@ -148,6 +150,8 @@ class BridgeTest(unittest.TestCase):
             port = re.search(rb"http://127\.0\.0\.1:(\d+)\s", self.log.read_bytes()[offset:])
             if port:
                 self.port = int(port[1])
+                self.target = self.api("/state")["publish_target"]
+                self.assertTrue(self.target.startswith(account + "#"))
                 return
             time.sleep(0.04)
         self.fail("Server failed to announce an ephemeral port")
@@ -176,11 +180,11 @@ class BridgeTest(unittest.TestCase):
         initial = self.api("/state")
         self.assertEqual(initial["models"], ["主模型", "备用模型"])
         self.assertEqual(initial["publishable"], CHANNELS)
-        self.api("/goals", smoke.plan(platforms=["抖音"], auto_publish=True), reject=True)
+        self.api("/goals", smoke.plan(platforms=["抖音"], auto_publish=True, publish_target=self.target), reject=True)
         self.assertEqual(self.api("/state")["goals"], [])
 
         due = int(time.time()) + 5
-        request = smoke.plan(platforms=CHANNELS, start_at=due, use_models=True, auto_publish=True)
+        request = smoke.plan(platforms=CHANNELS, start_at=due, use_models=True, auto_publish=True, publish_target=self.target)
         created = self.api("/goals", request)
         gid = created["goals"][0]["id"]
         state = self.wait_for(lambda s: all(j["status"] == "scheduled" for j in content(s).values()))
@@ -249,7 +253,7 @@ class BridgeTest(unittest.TestCase):
     def test_pause_restart_resume_and_crash_before_ack(self):
         self.release.clear()
         self.api("/pause", {"paused": True})
-        goal = self.api("/goals", smoke.plan(platforms=["微博"], auto_publish=True))["goals"][0]
+        goal = self.api("/goals", smoke.plan(platforms=["微博"], auto_publish=True, publish_target=self.target))["goals"][0]
         route = f"/goals/{goal['id']}/pause"
         self.api(route, {"paused": True})
         self.stop()
@@ -275,9 +279,40 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([key for _, key, _ in self.calls_to(PUBLISH)], [job["id"]])
         self.assertFalse(self.calls_to(FIRST) or self.calls_to(SECOND))
 
+    def test_change_of_account_preserves_only_a_draft(self):
+        self.api("/pause", {"paused": True})
+        plan = smoke.plan(platforms=["微博"], auto_publish=True, publish_target=self.target)
+        self.api("/goals", plan)
+        self.stop()
+        self.start(account="brand-02")
+        self.api("/goals", {**plan, "request_id": "stale-form"}, reject=True)
+        self.api("/pause", {"paused": False})
+        state = self.wait_for(lambda s: content(s)["微博"]["status"] == "ready")
+        self.assertIn("账号", content(state)["微博"]["detail"])
+        self.assertFalse(self.calls_to(PUBLISH))
+
+    def test_product_safety_and_duplicate_receipts(self):
+        plan = smoke.plan(platforms=["微博"], auto_publish=True, publish_target=self.target)
+        self.api("/goals", {**plan, "audience": "user@example.com"}, reject=True)
+        self.api("/goals", plan)
+        self.wait_for(lambda s: content(s)["微博"]["status"] == "published")
+        self.api("/goals", {**plan, "request_id": "another", "title": "Second"})
+        state = self.wait_for(lambda s: any(j["status"] == "unknown" for j in s["jobs"]))
+        self.assertEqual(sum(j["status"] == "published" for j in state["jobs"]), 1)
+        self.assertEqual(len(self.calls_to(PUBLISH)), 2)
+
+    def test_false_model_price_reverts_to_verified_draft(self):
+        self.api("/goals", smoke.plan(platforms=["微博"], product="changed-price",
+                                      use_models=True, auto_publish=True, publish_target=self.target))
+        state = self.wait_for(lambda s: content(s)["微博"]["status"] == "published")
+        self.assertEqual(content(state)["微博"]["model"], "本地模板（复验）")
+        post = self.calls_to(PUBLISH)[0][0]["draft"]["body"]
+        self.assertIn("¥699", post)
+        self.assertNotIn("¥1", post)
+
     def test_revoke_channel_before_dispatch(self):
         self.api("/pause", {"paused": True})
-        self.api("/goals", smoke.plan(platforms=["微博"], auto_publish=True))
+        self.api("/goals", smoke.plan(platforms=["微博"], auto_publish=True, publish_target=self.target))
         self.stop()
         self.start(channels=["X"])
         self.api("/pause", {"paused": False})

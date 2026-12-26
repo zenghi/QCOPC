@@ -100,6 +100,24 @@ impl Connectors {
     }
 
     fn configure(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
+        // Validate the actual values, not just names. A second environment variable
+        // can refer to the same secret. No privileged token belongs in a model header.
+        const RESERVED: [&str; 4] = [
+            "QCO_TOKEN",
+            "QCO_WORKER_TOKEN",
+            "QCO_PUBLISH_TOKEN",
+            "QCO_X_USER_TOKEN",
+        ];
+        let mut protected = Vec::new();
+        for name in RESERVED {
+            if let Some(token) = read(name)?.filter(|s| !s.is_empty()) {
+                ensure!(
+                    !protected.contains(&token),
+                    "所有者、工作节点、发布桥和 X 用户必须使用不同的令牌"
+                );
+                protected.push(token);
+            }
+        }
         let raw = read("QCO_MODELS")?.unwrap_or_default();
         let configs: Vec<ModelConfig> = if raw.trim().is_empty() {
             Vec::new()
@@ -130,18 +148,26 @@ impl Connectors {
                         .key_env
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    && !matches!(
-                        cfg.key_env.as_str(),
-                        "QCO_TOKEN"
-                            | "QCO_MODELS"
-                            | "QCO_PUBLISH_TOKEN"
-                            | "QCO_PUBLISH_URL"
-                            | "QCO_WORKER_TOKEN"
-                    ),
+                    && !RESERVED
+                        .into_iter()
+                        .chain(["QCO_MODELS", "QCO_PUBLISH_URL", "QCO_PUBLISH_ACCOUNT"])
+                        .any(|k| k.eq_ignore_ascii_case(&cfg.key_env)),
                 "请为模型密钥使用独立的环境变量名"
             );
             let key = read(&cfg.key_env)?.ok_or_else(|| anyhow!("模型密钥未设置"))?;
+            ensure!(!protected.contains(&key), "模型密钥不能复用其他角色的令牌");
+            ensure!(
+                protected.iter().all(|s| !cfg.label.contains(s)
+                    && !cfg.model.contains(s)
+                    && !cfg.base_url.contains(s)),
+                "模型配置不可包含其他角色的令牌"
+            );
             let mut endpoint = Endpoint::new(&cfg.base_url, &key)?;
+            ensure!(
+                models.iter().all(|m| m.endpoint.auth != endpoint.auth
+                    || m.endpoint.url.origin() == endpoint.url.origin()),
+                "不同来源的模型服务必须使用不同密钥"
+            );
             // Accept a base such as /v1 or an explicit chat completions URL.
             let path = endpoint.url.path().trim_end_matches('/').to_string();
             if path.ends_with("/chat/completions") {
@@ -189,6 +215,30 @@ impl Connectors {
 
     pub fn can_publish(&self) -> bool {
         self.publisher.is_some()
+    }
+
+    /// Bind the owner's consent to a named account profile and the bridge URL.
+    /// The address itself must not enter the owner API or the ledger.
+    pub fn publish_target(&self, account: &str) -> Result<String> {
+        let ep = self
+            .publisher
+            .as_ref()
+            .ok_or_else(|| anyhow!("尚未配置发布桥"))?;
+        ensure!(
+            !account.is_empty()
+                && account.chars().count() <= 48
+                && account
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "@._-".contains(c))
+                && !self.contains_secret(account),
+            "QCO_PUBLISH_ACCOUNT 应为非敏感账号标识，限 1 至 48 个字母、数字、汉字或 @._-"
+        );
+        let fingerprint = ring::digest::digest(&ring::digest::SHA256, ep.url.as_str().as_bytes());
+        let suffix: String = fingerprint.as_ref()[..12]
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect();
+        Ok(format!("{account}#{suffix}"))
     }
 
     fn contains_secret(&self, value: &str) -> bool {

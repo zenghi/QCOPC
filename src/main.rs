@@ -19,6 +19,19 @@ fn secret(k: &str) -> Result<Option<String>> {
     );
     Ok(Some(val.into()))
 }
+
+fn validate_access(addr: SocketAddr, has_owner: bool, channels: &[String]) -> Result<()> {
+    ensure!(
+        has_owner || addr.ip().is_loopback(),
+        "非回环监听必须设置 QCO_TOKEN"
+    );
+    ensure!(
+        has_owner || channels.is_empty(),
+        "启用实发白名单必须设置 QCO_TOKEN，包括本机模式"
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let addr: SocketAddr = env::var("QCO_BIND")
@@ -29,15 +42,6 @@ async fn main() -> Result<()> {
         owner: secret("QCO_TOKEN")?,
         worker: secret("QCO_WORKER_TOKEN")?,
     };
-    ensure!(
-        tokens.owner.is_some() || addr.ip().is_loopback(),
-        "非回环监听必须设置 QCO_TOKEN"
-    );
-    ensure!(
-        tokens.worker.is_none() || tokens.worker != tokens.owner,
-        "工作节点与所有者必须使用不同的令牌"
-    );
-    let bridges = Connectors::from_env()?;
     let allowed: Vec<String> = env::var("QCO_PUBLISH_ALLOWLIST")
         .unwrap_or_default()
         .split(',')
@@ -45,6 +49,8 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    validate_access(addr, tokens.owner.is_some(), &allowed)?;
+    let bridges = Connectors::from_env()?;
     ensure!(
         allowed.iter().all(|v| PLATFORMS.contains(&v.as_str())),
         "发布白名单存在未知平台"
@@ -56,7 +62,26 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data"));
     std::fs::create_dir_all(&path)?;
-    let app = Engine::new(Store::open(&path.join("qcopc.sqlite"))?, bridges, allowed);
+    let target = if allowed.is_empty() {
+        String::new()
+    } else {
+        let account =
+            env::var("QCO_PUBLISH_ACCOUNT").context("启用实发前需设置 QCO_PUBLISH_ACCOUNT")?;
+        ensure!(
+            [&tokens.owner, &tokens.worker]
+                .into_iter()
+                .flatten()
+                .all(|token| !account.contains(token)),
+            "账号标识不能含有访问令牌"
+        );
+        bridges.publish_target(&account)?
+    };
+    let app = Engine::new(
+        Store::open(&path.join("qcopc.sqlite"))?,
+        bridges,
+        allowed,
+        target,
+    );
     app.recover(true).map_err(anyhow::Error::msg)?;
     let socket = tokio::net::TcpListener::bind(addr)
         .await
@@ -72,4 +97,21 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_required_for_publishing_even_on_loopback() {
+        let local = "127.0.0.1:3000".parse().unwrap();
+        let external = "0.0.0.0:3000".parse().unwrap();
+        let channels = vec!["X".to_owned()];
+        assert!(validate_access(local, false, &[]).is_ok());
+        assert!(validate_access(local, false, &channels).is_err());
+        assert!(validate_access(external, false, &[]).is_err());
+        assert!(validate_access(local, true, &channels).is_ok());
+        assert!(validate_access(external, true, &channels).is_ok());
+    }
 }

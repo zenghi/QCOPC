@@ -224,3 +224,71 @@ fn content_fits_normal_form_limits_with_multibyte_inputs() {
         assert_eq!(repair(platform, &d), d);
     }
 }
+
+#[test]
+fn price_checks_accept_all_templates_and_ignore_specifications() {
+    for platform in PLATFORMS {
+        for amount in [1, 69900, 69901, 69950, 100_000_000] {
+            let draft = generate(
+                platform,
+                "A1 头戴式耳机",
+                "蓝牙 5.3，40 mm 单元，3.5mm 接口，2 种配色",
+                "通勤人群",
+                amount,
+            );
+            assert!(
+                inspect_price(&draft, amount).is_empty(),
+                "{platform} {amount}"
+            );
+        }
+    }
+}
+
+#[test]
+fn price_checks_use_exact_fen_for_mixed_width_and_mixed_case() {
+    let mut draft = demo("微博");
+    for (example, amount) in [
+        ("¥699，另有 2 款", 69900),
+        ("￥６９９．９０", 69990),
+        ("A1 CNY 699.9", 69990),
+        ("RMB 1,099.05", 109905),
+        ("￥１，０９９．０５", 109905),
+        ("１２０．９９ 元", 12099),
+        ("9.50 cNy", 950),
+        ("ＣＮＹ　０．０１", 1),
+        ("人民币 12.1", 1210),
+        ("到手价为 699", 69900),
+        ("参考价：６９９．５", 69950),
+        ("¥.50", 50),
+        ("A1，699元起", 69900),
+    ] {
+        draft.body = example.into();
+        assert!(inspect_price(&draft, amount).is_empty(), "{example}");
+        assert!(!inspect_price(&draft, amount + 1).is_empty(), "{example}");
+    }
+}
+
+#[test]
+fn price_mismatch_blocks_even_when_the_first_quoted_price_is_correct() {
+    let mut draft = demo("微博");
+    for amount in [
+        "￥699 和 ¥699.01",
+        "CNY 699\n实际价格 99",
+        "699元，限时价 199元",
+        "¥699.001",
+        "¥-699",
+        "¥699~799",
+        "¥699万元",
+        "¥99999999999999999999999999999",
+        "￥０．０１",
+    ] {
+        draft.body = amount.into();
+        assert!(!inspect_price(&draft, 69900).is_empty(), "{amount}");
+    }
+    draft.title = "A1 ¥500".into();
+    draft.asset = "封面价签 699.05元".into();
+    draft.kind = "CNY 70".into();
+    assert_eq!(inspect_price(&draft, 69900).len(), 4);
+    draft.body = "A1，3.5 mm 接口，功率 15W，图 1 / 3，9∶16 竖屏，12 元件".into();
+    assert_eq!(inspect_price(&draft, 69900).len(), 3);
+}

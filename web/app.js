@@ -53,9 +53,8 @@ const alertJob = j => ['blocked','unknown'].includes(j.status);
 const finished = j => ['ready','done','published'].includes(j.status);
 const taskName = j => j.kind==='content' ? j.platform : j.kind==='inventory'?'库存核对':'报价核算';
 const btn = (action, label, cls='btn', symbol='', id='', attrs='') => `<button type="button" class="${cls}" data-action="${action}" data-id="${esc(id)}" ${attrs}>${symbol?icon(symbol,18):''}${label}</button>`;
-const muted = text => '<span class="sub">'+esc(text)+'</span>';
 let snapshot = null, selected = '', lastVersion = '', loading = false, changing = false;
-let page = route(), jobFilter = 'all', offline = false, authNeeded = false, activeDraft, requestEpoch = 0;
+let page = route(), jobFilter = 'all', offline = false, authNeeded = false, requestEpoch = 0;
 let token = '', popTimer;
 try { token = sessionStorage.getItem('qcopcToken') || ''; } catch { /* private browsing */ }
 function route(){return Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : 'home'}
@@ -82,17 +81,26 @@ function openSheet(title, body, wide=false){
   if(!sheet.open)sheet.showModal();
   sheet.scrollTop=0;
 }
-function warn(msg){if(sheet.open)sheet.querySelector('.error').textContent=msg;else notify(msg)}
+function warn(msg){
+  if(!sheet.open)return notify(msg);
+  const error=sheet.querySelector('.error');
+  error.textContent=msg;
+  error.scrollIntoView({block:'nearest'});
+}
 function forget(){
   token='';snapshot=null;lastVersion='';selected='';requestEpoch++;
   try{sessionStorage.removeItem('qcopcToken')}catch{}
   if(sheet.open)sheet.close();
+  sheet.replaceChildren();
+  $('#toast').textContent='';
   showLogin();
 }
 function showLogin(error=''){
   authNeeded=true;
   app.innerHTML=`<div class="connect"><div class="brand">${logo}</div><img src="/orbit.svg" alt=""><h1>登录经营工作台</h1>
-    <form id="login"><label for="token" class="sub">输入服务器设置的访问令牌</label><input required id="token" name="token" type="password" autocomplete="current-password" placeholder="QCO_TOKEN"><div class="error" role="alert">${esc(error)}</div>
+    <form id="login" method="post"><label for="token" class="sub">输入服务器设置的访问令牌</label>
+    ${window.isSecureContext?'':'<p class="warning">当前连接未加密。建议通过 HTTPS 或受信任的私有网络访问。</p>'}
+    <input required id="token" name="token" type="password" autocomplete="current-password" placeholder="QCO_TOKEN"><div class="error" role="alert">${esc(error)}</div>
     <button class="btn primary block" type="submit">连接工作台 ${icon('arrow')}</button></form></div>`;
 }
 async function request(endpoint, data) {
@@ -143,7 +151,10 @@ async function act(endpoint,data,message,created=false){
   if(submit)submit.disabled=true;
   try{
     const result=await request(endpoint,data);
-    if(created){selected=result.goals[0]?.id||'';jobFilter='all'}
+    if(created){
+      selected=result.goals.find(g=>g.request_id===data.request_id)?.id||result.goals[0]?.id||'';
+      jobFilter='all';
+    }
     if(sheet.open)sheet.close();
     accept(result,true);
     if(created)go('home');
@@ -156,11 +167,13 @@ function render(){
   if(!snapshot)return;
   const goal=getGoal(), jobs=getJobs(), events=snapshot.events.filter(e=>e.goal_id===selected||!e.goal_id);
   const counts={done:jobs.filter(finished).length, pending:jobs.filter(alertJob).length, active:jobs.filter(j=>!finished(j)&&!alertJob(j)).length};
-  const paused=snapshot.paused||goal?.paused;
-  const banner=offline?'已断开':snapshot.paused?'已全局暂停':goal?.paused?'目标已暂停':!goal?'已就绪':counts.active?'托管运行中':'托管已开启';
+  const overview=page==='home'&&snapshot.goals.length>1;
+  const paused=snapshot.paused||(overview?snapshot.goals.every(g=>g.paused):page!=='devices'&&goal?.paused);
+  const active=overview?snapshot.jobs.some(j=>!alertJob(j)&&!finished(j)):counts.active;
+  const banner=offline?'已断开':snapshot.paused?'已全局暂停':paused?'目标已暂停':!goal?'已就绪':active?'托管运行中':'托管已开启';
   const content=goal||page==='devices' ? ({home,agent,rules,media,sales,history:recap,devices})[page](goal,jobs,events,counts) : home(null,[],[],counts);
-  const selector=goal?`<div class="scope">${icon('target',18)}
-    <select aria-label="切换目标" id="goal-picker">${snapshot.goals.map(g=>`<option value="${esc(g.id)}" ${g.id===selected?'selected':''}>${esc(g.title)}${g.paused?' · 暂停':''}</option>`).join('')}</select>${icon('down',16)}</div>`:'';
+  const selector=goal&&!overview&&page!=='devices'?`<div class="scope">${icon('target',18)}
+    <select aria-label="切换目标" id="goal-picker">${snapshot.goals.map(g=>`<option value="${esc(g.id)}" ${g.id===selected?'selected':''}>${esc(g.title)}${snapshot.goals.length>1?' · '+clock(g.created_at):''}${g.paused?' · 暂停':''}</option>`).join('')}</select>${icon('down',16)}</div>`:'';
   document.title=pages[page]+' · QCOPC';
   app.innerHTML=`<aside>
     <a class="brand" href="#home">${logo}</a>
@@ -172,7 +185,7 @@ function render(){
     <header><div class="heading"><h1>${pages[page]}</h1><span class="mode ${paused||offline?'paused':''}"><i></i>${banner}</span></div>
     <div class="controls">
     ${btn('new','新建目标','btn primary','plus')}
-    ${btn('pause',snapshot.paused?'恢复全部':'暂停全部','btn',snapshot.paused?'play':'pause')}
+    ${btn('pause',snapshot.paused?'恢复全部':'暂停全部','btn',snapshot.paused?'play':'pause','',snapshot.paused?'aria-label="恢复全部"':'aria-label="暂停全部"')}
     </div></header>
     ${offline?'<div class="warning">服务断线，以下为最后一次同步的记录。正在重连…</div>':''}
     ${selector}
@@ -186,20 +199,46 @@ const metric=(label,n,unit='项')=>`<div><span>${label}</span><b>${fmt(n)}<small
 function logRows(rows,full=false){
   return rows.length?`<div class="eventlist">${rows.map(e=>`<div class="event ${e.level==='warn'?'warn':''}"><time>${clock(e.at,full)}</time><span class="mark">${icon(e.level==='warn'?'warning':e.level==='ok'?'tick':'graph',15)}</span><div>${esc(e.message)}</div></div>`).join('')}</div>`:empty('运行记录会出现在这里。');
 }
-function home(g,jobs,events,counts){
+function goalRows(limit){
+  const tally=new Map(snapshot.goals.map(g=>[g.id,{done:0,pending:0,total:0}]));
+  for(const job of snapshot.jobs){
+    const count=tally.get(job.goal_id);
+    if(!count)continue;
+    count.total++;
+    if(finished(job))count.done++;
+    if(alertJob(job))count.pending++;
+  }
+  const goals=snapshot.goals.slice().sort((a,b)=>tally.get(b.id).pending-tally.get(a.id).pending);
+  return '<div class="goalrows">'+goals.slice(0,limit).map(g=>{
+    const {done,pending,total}=tally.get(g.id);
+    const state=pending?stamp(pending+' 项待处理','amber'):g.paused||snapshot.paused?stamp('已暂停'):done===total?stamp('已完成','mint'):stamp('推进中','blue');
+    return `<button data-action="switch" data-id="${esc(g.id)}">
+      <div><b>${esc(g.title)}</b><p>${esc(g.product)} · ${clock(g.created_at)}</p></div>
+      <span class="sub">完成 ${done} / ${total}</span>${state}${icon('right',16)}</button>`;
+  }).join('')+'</div>';
+}
+function home(g,jobs,events){
+  const all=snapshot.goals, overview=all.length>1;
+  const paused=new Set(all.filter(goal=>goal.paused).map(goal=>goal.id));
   const alerts=snapshot.jobs.filter(alertJob);
   const active=snapshot.jobs.filter(j=>!finished(j)&&!alertJob(j));
-  const headline=offline?'正在恢复连接':!g?'把目标交给 AI 团队':snapshot.paused?'所有目标已暂停':alerts.length?alerts.length+' 项需要你处理':active.length?'任务正在自主推进':'目前无需你处理';
-  const stats=g?`<div class="metrics">${metric('已完成',snapshot.jobs.filter(finished).length)}${metric('推进中',active.length)}${metric('待处理',alerts.length)}</div>`:
+  const waiting=snapshot.paused||active.some(j=>paused.has(j.goal_id));
+  const headline=offline?'正在恢复连接':!g?'把目标交给 AI 团队':snapshot.paused?'所有目标已暂停':alerts.length?alerts.length+' 项需要你处理':paused.size===all.length?'目标已暂停':active.some(j=>!paused.has(j.goal_id))?'任务正在自主推进':waiting?'任务等待恢复':'目前无需你处理';
+  const stats=g?`<div class="metrics">${metric('已完成',snapshot.jobs.filter(finished).length)}${metric(waiting?'待推进':'推进中',active.length)}${metric('待处理',alerts.length)}</div>`:
     `<p class="lead">一次交代商品、利润底线和渠道。工作台自动核对库存、测算报价、生成内容并质检。</p>
       <div class="heroactions">${btn('new','设定经营目标','btn primary','plus')}${btn('demo','体验示例','btn','play')}</div>
-      <div class="safety">${icon('shield',15)}示例仅在本地运行，不会发布或扣费</div>`;
-  const goalMenu=g?`<div class="goaltext"><strong>${esc(g.title)}</strong><span>预算 ${money(g.budget_cents)}　·　毛利底线 ${g.margin_pct}%</span></div>`:'<span class="eyebrow">QCOPC　/　自主经营</span>';
+      <div class="safety">${icon('shield',15)}示例使用模板，不会对外发布或扣费</div>`;
+  const goalMenu=overview?`<div class="goaltext overview"><strong>全部经营目标</strong><span>共 ${all.length} 个目标　·　${snapshot.paused?all.length:paused.size} 个暂停　·　${all.filter(goal=>goal.order).length} 笔订单</span></div>`:
+    g?`<div class="goaltext"><strong>${esc(g.title)}</strong><span>预算 ${money(g.budget_cents)}　·　毛利底线 ${g.margin_pct}%</span></div>`:'<span class="eyebrow">QCOPC　/　自主经营</span>';
+  const action=alerts.length?btn('alerts','查看全部异常','btn amberbtn','warning'):overview?btn('goals','查看全部目标 '+icon('right',16),'subbtn'):btn('page','查看 Agent 调度 '+icon('right',16),'subbtn','','agent');
+  const names=new Map(all.map(goal=>[goal.id,goal.title]));
+  const recent=overview?snapshot.events.slice(0,6).map(e=>({...e,message:[names.get(e.goal_id),e.message].filter(Boolean).join(' · ')})):events.slice(0,6);
   return `<section class="hero">
     <img class="orbit" src="/orbit.svg" alt="">
     <div class="herotext">${goalMenu}<h2>${headline}</h2>${stats}
-    ${!g?'':alerts.length?btn('alerts','查看全部异常','btn amberbtn','warning'):btn('page','查看 Agent 调度 '+icon('right',16),'subbtn','','agent')}</div></section>`+
-    (g?section('最近处理记录','agent',logRows(events.slice(0,6)),btn('page','全部记录 '+icon('right',16),'subbtn','','history')) :
+    ${g?action:''}</div></section>`+
+    (overview?section('目标进度','target',goalRows(5),all.length>5?btn('goals','全部 '+all.length+' 个 '+icon('right',16),'subbtn'):''):'')+
+    (g?section('最近处理记录','agent',logRows(recent),overview?'':btn('page','全部记录 '+icon('right',16),'subbtn','','history')) :
       section('设定一次，自动推进','agent',`<div class="features">
        ${[['media','多平台宣发','按渠道生成标题、文案和素材建议。'],['sales','销售与履约','核对可用库存，按毛利底线测算报价。'],['shield','独立验收','自动检查和修复，仅把异常留给你。']].map(([i,t,d])=>`<div><div class="featureicon">${icon(i)}</div><b>${t}</b><p>${d}</p></div>`).join('')}</div>`));
 }
@@ -208,7 +247,7 @@ function jobRows(list){
   if(!list.length)return empty('没有符合条件的任务。');
   return '<div class="joblist">'+list.map(j=>`<button class="jobrow" data-action="job" data-id="${esc(j.id)}">
     <div class="jobname">${icon(j.kind==='inventory'?'box':j.kind==='quote'?'wallet':'file',19)}${esc(taskName(j))}</div>
-    <div class="jobdetail">${esc(j.detail)}<div class="sub">${esc([j.worker,j.model].filter(Boolean).join(' · ')||'等待分配')}</div></div>
+    <div class="jobdetail">${esc(j.detail)}<div class="sub">${esc([j.goalTitle,j.worker,j.model].filter(Boolean).join(' · ')||'等待分配')}</div></div>
     <time>${clock(j.updated_at)}</time>${statusTag(j)}${icon('right',17)}</button>`).join('')+'</div>';
 }
 function agent(g,jobs,events,counts){
@@ -273,7 +312,7 @@ function sales(g,jobs){
   const details=section(esc(g.product),'sales',`<div class="twocol">
     ${dataRows([['商品标价',money(g.price_cents)],['综合成本',money(g.cost_cents)],['毛利底线',g.margin_pct+'%'],['当前可用',fmt(available)+' 件']])}
     ${dataRows([['客户需求',fmt(g.qty)+' 件'],['客户出价',g.offer_cents?money(g.offer_cents):'未提供'],['建议单价',money(quotePrice(g))],['预计总额',money(quotePrice(g)*g.qty)]])}
-    </div>${order?'':`<div class="toolbar"><p>${message}</p>${canConfirm?btn('confirm','登记本地订单','btn primary','plus',g.id):!g.qty||available<g.qty?btn('clone','沿用资料新建','btn','copy',g.id):''}</div>`}`);
+    </div>${order?'':`<div class="toolbar"><p>${message}</p><div class="actions">${btn('stock','更新库存','btn','box',g.id)}${canConfirm?btn('confirm','登记本地订单','btn primary','plus',g.id):!g.qty?btn('clone','沿用资料新建','btn','copy',g.id):''}</div></div>`}`);
   if(!order)return details+section('自动核对结果','shield',jobRows(jobs.filter(j=>j.kind!=='content')));
   const due=order.total_cents-order.paid_cents;
   return section('订单与回款','wallet',`<div class="metrics money">
@@ -317,7 +356,7 @@ function amount(name,label,value,limit=1000000,step='0.01',min=0){
 function createForm(g={}){
   const selectedPlatforms=g.platforms||snapshot.platforms.slice(0,7);
   const modelOption=snapshot.models.length?`<label class="check"><input type="checkbox" name="use_models">使用已配置模型处理公开商品资料</label>`:'';
-  const publishOption=snapshot.publishable.length?`<p>实发白名单 · ${esc(snapshot.publishable.join('、'))}</p><label class="check"><input type="checkbox" name="auto_publish">授权以下渠道按排期自动发布</label>`:'';
+  const publishOption=snapshot.publishable.length?`<p>实发账号 · ${esc(snapshot.publish_target.split('#')[0])} ／ ${esc(snapshot.publishable.join('、'))}</p><label class="check"><input type="checkbox" name="auto_publish" value="${esc(snapshot.publish_target)}">授权以下渠道按排期自动发布</label>`:'';
   openSheet('新建经营目标',`<form id="create" data-request="${uid()}">
     <div class="split intro"><span>一次填写，自动派工</span>${btn('example','填入示例','subbtn','power')}</div>
     <div class="formgrid">
@@ -343,7 +382,7 @@ function createForm(g={}){
       ${amount('interval','渠道间隔（分钟）',g.interval_min??60,10080,'1')}
     </div>
     ${modelOption}${publishOption}
-    <p class="hint">${snapshot.paused?'当前全局暂停，创建后等待恢复。':''}默认只生成文案和素材建议，不向外发布。排期按此设备时区填写。</p>
+    <p class="hint">${snapshot.paused?'当前全局暂停，创建后等待恢复。':''}默认只生成文案和素材建议，不向外发布。公开商品资料可分配给已接入的执行设备。排期按此设备时区填写。</p>
     <button class="btn primary block" type="submit">${icon('play',17)}创建并派工</button>
     </form>`,true);
 }
@@ -359,9 +398,11 @@ function submitGoal(form){
   if(!config.platforms.length)return warn('请选择至少一个宣发渠道。');
   if(config.reserved>config.stock)return warn('预留量不能大于库存。');
   if(config.auto_publish){
+    config.publish_target=data.get('auto_publish');
+    if(config.publish_target!==snapshot.publish_target)return warn('账号配置已变更，请重新打开表单。');
     if(config.platforms.some(p=>!snapshot.publishable.includes(p)))return warn('请仅勾选白名单内渠道，或关闭自动发布。');
     const when=config.start_at?clock(config.start_at):'现在';
-    if(!confirm(`确认授权发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n首条排期为${when}，间隔 ${config.interval_min} 分钟。通过质检后将自动发出，已提交的操作无法撤回。`))return;
+    if(!confirm(`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n首条排期为${when}，间隔 ${config.interval_min} 分钟。通过质检后将自动发出，已提交的操作无法撤回。`))return;
   }
   act('goals',config,'目标已创建，任务已入队',true);
 }
@@ -385,7 +426,15 @@ function jobSheet(id){
   openSheet(taskName(j),`<div class="split"><b>${esc(goal?.title)}</b>${statusTag(j)}</div>
     <p class="hint">${esc(j.detail)}</p>
     ${dataRows([['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)],...(draft?[['排期',clock(j.due_at)]]:[]),...(j.receipt?[['回执',j.receipt]]:[])])}
-    ${receipt}${box}${!draft&&alertJob(j)?btn('clone','沿用资料新建目标','btn block','copy',goal.id):''}`);
+    ${receipt}${box}${!goal.order&&j.kind!=='content'?btn('stock','更新库存','btn block primary','box',goal.id):!draft&&alertJob(j)?btn('clone','沿用资料新建目标','btn block','copy',goal.id):''}`);
+}
+function editStock(id){
+  const g=snapshot.goals.find(item=>item.id===id);
+  if(!g||g.order)return warn('此目标已不可修改库存。');
+  openSheet('更新库存',`<form id="stock" data-id="${esc(id)}"><b>${esc(g.product)}</b>
+    <div class="formgrid">${amount('stock','现有库存（件）',g.stock,1000000,'1')}${amount('reserved','已预留（件）',g.reserved,1000000,'1')}</div>
+    <p class="hint">仅更新此目标的库存记录，系统会自动复核库存与报价。${g.auto_publish?'核对通过后，未发出的内容将按排期自动发布。':''}</p>
+    <button type="submit" class="btn primary block">更新并复核</button></form>`);
 }
 function showOrder(action){
   const g=getGoal();
@@ -429,6 +478,11 @@ document.addEventListener('submit',event=>{
       try{sessionStorage.setItem('qcopcToken',token)}catch{}
       refresh(true);break;
     case 'create':submitGoal(f);break;
+    case 'stock':{
+      const stock=+form.get('stock'), reserved=+form.get('reserved');
+      if(reserved>stock)return warn('预留量不能大于库存。');
+      act('goals/'+idPath(f.dataset.id)+'/stock',{stock,reserved},'库存已更新，等待复核');break;
+    }
     case 'order':
       act('goals/'+idPath(f.dataset.id)+'/order',{action:f.dataset.order,amount_cents:cents(form.get('amount')||0),request_id:f.dataset.request},'已登记');break;
     case 'draft':{
@@ -469,8 +523,14 @@ document.addEventListener('click',event=>{
       act('goals/'+idPath(id)+'/pause',{paused:!g.paused},g.paused?'已恢复此目标':'已暂停此目标，在途操作无法撤回');break;
     }
     case 'filter':jobFilter=id;render();break;
-    case 'alerts':openSheet('全部待处理任务',jobRows(snapshot.jobs.filter(alertJob)),true);break;
+    case 'goals':openSheet('全部经营目标',goalRows(),true);break;
+    case 'switch':selected=id;jobFilter='all';go('agent');break;
+    case 'alerts':{
+      const names=new Map(snapshot.goals.map(g=>[g.id,g.title]));
+      openSheet('全部待处理任务',jobRows(snapshot.jobs.filter(alertJob).map(j=>({...j,goalTitle:names.get(j.goal_id)}))),true);break;
+    }
     case 'job':jobSheet(id);break;
+    case 'stock':editStock(id);break;
     case 'copy':copyDraft(el);break;
     case 'confirm':case 'ship':case 'collect':showOrder(action);break;
     case 'export':exportDrafts();break;

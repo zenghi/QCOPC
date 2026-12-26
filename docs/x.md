@@ -35,15 +35,20 @@ export QCO_X_ENABLE=1
 ./target/release/qcopc-x-bridge
 ```
 
-**终端二** 启动工作台。只输入同一串桥令牌，X 用户令牌仅供终端一使用。若已有排期，先检查旧目标并暂停不希望发送的任务。已运行的工作台应先正常停止，再使用原数据目录和原有登录设置重启。
+**终端二** 启动工作台。即使只在本机运行，启用实发白名单也必须设置独立的 `QCO_TOKEN`。请使用至少 32 位随机可见 ASCII 字符作为老板登录令牌，再输入与终端一相同的桥令牌。X 用户令牌仅供终端一使用。若已有排期，先检查旧目标并暂停不希望发送的任务。已运行的工作台应先正常停止，再使用原数据目录和原有登录设置重启。
 
 ```bash
+read -rs -p '老板登录令牌 ' QCO_TOKEN && echo
 read -rs -p '本地桥专用令牌 ' QCO_PUBLISH_TOKEN && echo
-export QCO_PUBLISH_TOKEN
+export QCO_TOKEN QCO_PUBLISH_TOKEN
 export QCO_PUBLISH_URL='http://127.0.0.1:3911/posts'
+export QCO_PUBLISH_ACCOUNT='brand-x'
 export QCO_PUBLISH_ALLOWLIST='X'
 ./target/release/qcopc
 ```
+
+请将 `QCO_PUBLISH_ACCOUNT` 改成可公开的账号标识，可用汉字、字母、数字和 `@._-`，最长 48 字符。该标识会显示在界面中。更换品牌或平台账号时必须更换此标识。旧排期到点后会核对该标识和发布桥地址的指纹，发生变化时保留草稿。工作台无法自动发现桥后方更换了账号或令牌。请先暂停旧目标，再同步变更账号标识与桥端配置。
+
 
 先用关闭自动发布的目标检查 X 文案。确认账号和内容后，再创建仅选 X 的新目标，明确开启自动发布及排期。要停发，先在工作台暂停目标，再停止发布桥。已提交的请求无法撤回。移除主服务的发布配置并重启，可关闭后续接入。
 

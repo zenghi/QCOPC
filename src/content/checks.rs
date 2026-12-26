@@ -32,7 +32,7 @@ fn has_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
 }
 
-fn folded(ch: char) -> char {
+pub(super) fn folded(ch: char) -> char {
     let ch = match ch {
         '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
         _ => ch,

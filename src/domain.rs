@@ -54,12 +54,29 @@ pub struct Plan {
     #[serde(default)]
     pub auto_publish: bool,
     #[serde(default)]
+    pub publish_target: String,
+    #[serde(default)]
     pub use_models: bool,
     #[serde(default)]
     pub request_id: String,
 }
 
 impl Plan {
+    pub(crate) fn safe_input(&self) -> bool {
+        // Also check material which a particular template might omit.
+        let d = Draft {
+            title: self.product.clone(),
+            body: ["商品资料", &self.selling_points, &self.audience]
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            asset: "素材".into(),
+            kind: "资料".into(),
+        };
+        crate::content::inspect("微信公众号", &d).is_empty()
+    }
+
     pub fn validate(&self, models: bool, allowed: &[String]) -> Validation<()> {
         for (v, n, required) in [
             (&self.title, 100, true),
@@ -306,7 +323,13 @@ impl Ledger {
         );
         self.events.truncate(500);
     }
-    pub fn create(&mut self, mut plan: Plan, models: bool, allowed: &[String]) -> Validation<()> {
+    pub fn create(
+        &mut self,
+        mut plan: Plan,
+        models: bool,
+        allowed: &[String],
+        target: &str,
+    ) -> Validation<()> {
         plan.title = plan.title.trim().to_string();
         plan.product = plan.product.trim().to_string();
         if !plan.request_id.is_empty() {
@@ -324,6 +347,18 @@ impl Ledger {
             }
         }
         plan.validate(models, allowed)?;
+        if plan.auto_publish {
+            check(
+                !target.is_empty() && plan.publish_target == target,
+                "发布账号配置已变更，请重新核对目标",
+            )?;
+            check(
+                plan.safe_input(),
+                "商品资料未通过公开内容检查，无法授权自动发布",
+            )?;
+        } else {
+            check(plan.publish_target.is_empty(), "仅实发目标需要发布账号")?;
+        }
         check(
             !plan.auto_publish || !plan.request_id.is_empty(),
             "自动发布必须携带唯一请求标识",

@@ -3,8 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 mod checks;
+mod prices;
 mod templates;
 
+pub use self::prices::inspect_price;
 pub use self::templates::generate;
 
 pub const PLATFORMS: [&str; 16] = [

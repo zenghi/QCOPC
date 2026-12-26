@@ -242,3 +242,61 @@ async fn sends_job_once_and_requires_explicit_receipt() {
     }
     assert!(mock.calls.is_empty());
 }
+
+#[test]
+fn separate_inbound_bridge_x_and_model_credentials() {
+    let reserved = [
+        "QCO_TOKEN",
+        "QCO_WORKER_TOKEN",
+        "QCO_PUBLISH_TOKEN",
+        "QCO_X_USER_TOKEN",
+    ];
+    for (i, &name) in reserved.iter().enumerate() {
+        // A second name for the same secret must not bypass the reserved-name check.
+        for alias in [name, "DEMO_KEY"] {
+            let mut config = model("模型", "https://example.invalid/v1");
+            config["key_env"] = json!(alias);
+            let err = Connectors::configure(|k| {
+                Ok(match k {
+                    "QCO_MODELS" => Some(json!([config]).to_string()),
+                    "QCO_PUBLISH_URL" if name == "QCO_PUBLISH_TOKEN" => {
+                        Some("https://bridge.invalid".into())
+                    }
+                    _ if k == name || k == alias => Some(MODEL_KEY.to_owned()),
+                    _ => None,
+                })
+            })
+            .err()
+            .expect("reserved token should not be sent to a model");
+            assert!(!format!("{err:?}").contains(MODEL_KEY));
+        }
+        for &other in &reserved[..i] {
+            let err = Connectors::configure(|k| {
+                Ok(match k {
+                    "QCO_PUBLISH_URL" if [name, other].contains(&"QCO_PUBLISH_TOKEN") => {
+                        Some("https://bridge.invalid".into())
+                    }
+                    _ if k == name || k == other => Some(PUBLISH_KEY.to_owned()),
+                    _ => None,
+                })
+            })
+            .err()
+            .expect("different roles must not share a credential");
+            assert!(!format!("{err:?}").contains(PUBLISH_KEY));
+        }
+    }
+}
+
+#[tokio::test]
+async fn model_keys_are_scoped_to_one_origin() {
+    let primary = model("主笔", "https://a.example.invalid/v1");
+    let same = model("备用", "https://a.example.invalid:443/other");
+    assert!(config(Some(&json!([primary, same]).to_string()), None).is_ok());
+    for url in [
+        "https://a.example.invalid:8443",
+        "https://b.example.invalid",
+    ] {
+        let other = model("备用", url);
+        assert!(config(Some(&json!([primary, other]).to_string()), None).is_err());
+    }
+}

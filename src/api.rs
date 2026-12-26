@@ -165,8 +165,14 @@ fn after(e: &Engine, status: Validation<()>) -> Response {
 async fn create(State(e): State<Engine>, p: Input<Plan>) -> Response {
     after(
         &e,
-        e.store
-            .change(|l| l.create(body(p)?, !e.bridges.labels().is_empty(), &e.allowed)),
+        e.store.change(|l| {
+            l.create(
+                body(p)?,
+                !e.bridges.labels().is_empty(),
+                &e.allowed,
+                &e.target,
+            )
+        }),
     )
 }
 async fn pause(State(e): State<Engine>, p: Input<Toggle>) -> Response {

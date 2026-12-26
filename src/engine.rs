@@ -19,6 +19,7 @@ pub struct Engine {
     pub store: Arc<Store>,
     pub bridges: Connectors,
     pub allowed: Vec<String>,
+    pub target: String,
     workers: Arc<Mutex<BTreeMap<String, i64>>>,
 }
 #[derive(Deserialize)]
@@ -28,6 +29,12 @@ pub struct Completion {
     pub name: String,
     pub lease: String,
     pub draft: Draft,
+}
+
+enum Dispatch {
+    Idle,
+    Handled,
+    Execute(Box<(Job, Plan)>),
 }
 
 const LOCAL: &str = "本机";
@@ -41,20 +48,6 @@ fn active(l: &Ledger, j: &Job) -> bool {
 fn public_input(p: &Plan, j: &Job) -> Value {
     json!({"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"platform":j.platform})
 }
-fn safe_input(p: &Plan) -> bool {
-    // Also check material which a particular template might omit.
-    let d = Draft {
-        title: p.product.clone(),
-        body: ["商品资料", &p.selling_points, &p.audience]
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
-        asset: "素材".into(),
-        kind: "资料".into(),
-    };
-    content::inspect("微信公众号", &d).is_empty()
-}
 fn local_draft(p: &Plan, platform: &str) -> Draft {
     content::generate(
         platform,
@@ -66,7 +59,7 @@ fn local_draft(p: &Plan, platform: &str) -> Draft {
 }
 
 impl Engine {
-    pub fn new(store: Store, bridges: Connectors, allowed: Vec<String>) -> Self {
+    pub fn new(store: Store, bridges: Connectors, allowed: Vec<String>, target: String) -> Self {
         let allowed = if bridges.can_publish() {
             allowed
         } else {
@@ -76,6 +69,7 @@ impl Engine {
             store: Arc::new(store),
             bridges,
             allowed,
+            target,
             workers: Default::default(),
         }
     }
@@ -98,7 +92,7 @@ impl Engine {
                 let map=j.as_object_mut().unwrap();map.remove("lease");map.remove("expires");
             }
             json!({"paused":l.paused,"platforms":content::PLATFORMS,"models":self.bridges.labels(),
-                "publishable":self.allowed,"workers":workers,"goals":l.goals,"jobs":jobs,"events":l.events})
+                "publishable":self.allowed,"publish_target":self.target,"workers":workers,"goals":l.goals,"jobs":jobs,"events":l.events})
         })
     }
     pub fn claim(&self, name: &str) -> Validation<Value> {
@@ -134,7 +128,7 @@ impl Engine {
                     && active(l, j)
                     && l.goals
                         .iter()
-                        .any(|g| g.id == j.goal_id && !g.plan.use_models && safe_input(&g.plan))
+                        .any(|g| g.id == j.goal_id && !g.plan.use_models && g.plan.safe_input())
             })
         };
         if !self.store.read(|l| next(l).is_some()) {
@@ -297,7 +291,7 @@ impl Engine {
             .min()
             .map(|(_, _, i)| i)
     }
-    fn next(&self) -> Validation<Option<(Job, Plan)>> {
+    fn next(&self) -> Validation<Dispatch> {
         let t = now();
         let wait = self
             .workers
@@ -306,11 +300,11 @@ impl Engine {
             .values()
             .any(|ts| t - *ts <= ONLINE);
         if !self.store.read(|l| self.pick(l, wait).is_some()) {
-            return Ok(None);
+            return Ok(Dispatch::Idle);
         }
         self.store.change(|l| {
             let Some(i) = self.pick(l, wait) else {
-                return Ok(None);
+                return Ok(Dispatch::Idle);
             };
             let j = &mut l.jobs[i];
             let p = l
@@ -320,12 +314,26 @@ impl Engine {
                 .unwrap()
                 .plan
                 .clone();
-            let before = j.clone();
             match j.status {
                 Status::Review => review(j, &p),
                 Status::Scheduled => {
                     if !p.auto_publish || !self.allowed.contains(&j.platform) {
                         j.transition(Status::Ready, "渠道未启用，保留草稿");
+                    } else if self.target.is_empty() || p.publish_target != self.target {
+                        j.transition(
+                            Status::Ready,
+                            "发布账号或接口已变化，保留草稿。如需发布请重新创建目标",
+                        );
+                    } else if !p.safe_input()
+                        || !j
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| check_draft(&j.platform, d, &p).is_empty())
+                    {
+                        j.transition(
+                            Status::Blocked,
+                            "待发布内容或商品资料未通过复验，已停止发送",
+                        );
                     } else {
                         j.transition(Status::Publishing, "已提交发布请求，等待回执");
                         j.expires = t + 60;
@@ -354,7 +362,7 @@ impl Engine {
                 }
             }
             if matches!(j.status, Status::Running | Status::Publishing) {
-                return Ok(Some((j.clone(), p)));
+                return Ok(Dispatch::Execute(Box::new((j.clone(), p))));
             }
             let event = format!(
                 "{} · {}",
@@ -373,7 +381,7 @@ impl Engine {
             };
             l.log(&gid, event, level);
             // A synchronous decision consumed this slot, no outbound operation.
-            Ok(Some((before, p)))
+            Ok(Dispatch::Handled)
         })
     }
     async fn execute(&self, job: Job, p: Plan) -> Validation<()> {
@@ -405,8 +413,14 @@ impl Engine {
             let payload = json!({"job_id":job.id,"platform":job.platform,"product":p.product,"draft":job.draft});
             let result = self.bridges.publish(&job.id, payload).await;
             return self.store.change(|l| {
+                let duplicate = result
+                    .as_ref()
+                    .is_ok_and(|r| l.jobs.iter().any(|j| &j.receipt == r));
                 let j = owned(l, &job)?;
                 match result {
+                    Ok(_) if duplicate => {
+                        j.transition(Status::Unknown, "回执已用于其他任务，请核实，禁止自动重发")
+                    }
                     Ok(r) => {
                         j.receipt = r;
                         j.transition(Status::Published, "发布桥已返回成功回执");
@@ -425,7 +439,7 @@ impl Engine {
         }
         let mut draft = local_draft(&p, &job.platform);
         let mut model = "本地模板".to_string();
-        if p.use_models && safe_input(&p) && content::inspect(&job.platform, &draft).is_empty() {
+        if p.use_models && p.safe_input() && content::inspect(&job.platform, &draft).is_empty() {
             let mut input = public_input(&p, &job);
             input["draft"] = json!(draft);
             if let Ok(Ok((result, label))) =
@@ -465,9 +479,8 @@ impl Engine {
                     break;
                 }
                 match self.next() {
-                    Ok(Some((job, p)))
-                        if matches!(job.status, Status::Running | Status::Publishing) =>
-                    {
+                    Ok(Dispatch::Execute(task)) => {
+                        let (job, p) = *task;
                         let owner = self.clone();
                         tasks.spawn(async move {
                             if let Err(e) = owner.execute(job, p).await {
@@ -475,8 +488,8 @@ impl Engine {
                             }
                         });
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
+                    Ok(Dispatch::Handled) => {}
+                    Ok(Dispatch::Idle) => break,
                     Err(e) => {
                         eprintln!("scheduler: {e}");
                         break;
@@ -494,6 +507,12 @@ fn owned<'a>(l: &'a mut Ledger, j: &Job) -> Validation<&'a mut Job> {
         .ok_or("任务已移交".into())
 }
 
+fn check_draft(platform: &str, draft: &Draft, p: &Plan) -> Vec<String> {
+    let mut reasons = content::inspect(platform, draft);
+    reasons.extend(content::inspect_price(draft, p.price_cents));
+    reasons
+}
+
 fn review(job: &mut Job, p: &Plan) {
     let Some(d) = job.draft.as_ref() else {
         job.transition(Status::Blocked, "缺少产物");
@@ -501,18 +520,18 @@ fn review(job: &mut Job, p: &Plan) {
     };
     let mut draft = d.clone();
     let mut note = String::new();
-    let mut reasons = content::inspect(&job.platform, &draft);
+    let mut reasons = check_draft(&job.platform, &draft, p);
     if !reasons.is_empty() {
         let fixed = content::repair(&job.platform, &draft);
         if fixed != draft {
             draft = fixed;
             note = "已自动修复格式，".into();
-            reasons = content::inspect(&job.platform, &draft);
+            reasons = check_draft(&job.platform, &draft, p);
         }
     }
-    if !reasons.is_empty() && p.use_models && job.model != "手动编辑" && safe_input(p) {
+    if !reasons.is_empty() && p.use_models && job.model != "手动编辑" && p.safe_input() {
         let local = local_draft(p, &job.platform);
-        if content::inspect(&job.platform, &local).is_empty() {
+        if check_draft(&job.platform, &local, p).is_empty() {
             draft = local;
             reasons.clear();
             job.attempts += 1;
