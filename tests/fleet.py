@@ -181,6 +181,27 @@ class Fleet(unittest.TestCase):
         self.assertIn("本地模板",state["jobs"][-1]["model"])
         self.assertGreater(next(n for n in state["fleet"]["nodes"] if n["name"]=="b")["score"]["cooldown"],time.time())
 
+    def test_successful_worker_does_not_starve_equally_reliable_peers(self):
+        self.call('/pause', {'paused':True})
+        self.call('/goals', smoke.plan(node_copy=True, platforms=["微博","小红书","抖音","淘宝"]))
+        self.assertIsNone(self.claim('a'))
+        self.assertIsNone(self.claim('b'))
+        self.call('/pause', {'paused':False})
+        # B polls first. On an equal bid it should get the lease immediately
+        # even though its name sorts last. A must then have priority.
+        for i in range(4):
+            t=self.claim("b")
+            name="b"
+            if i%2:
+                self.assertIsNone(t)
+                t=self.claim("a")
+                name="a"
+            self.assertIsNotNone(t)
+            self.call('/node/finish', dict(id=t['id'],lease=t['lease'],draft=t['draft']),name)
+        tasks=self.call('/state')['fleet']['tasks']
+        self.assertEqual(sorted(t['node'] for t in tasks),['a','a','b','b'])
+        self.assertTrue(all(t['state']=='done' for t in tasks))
+
     def test_daily_budget_follows_node_across_restarts_and_routes_elsewhere(self):
         stop(self.srv)
         self.limits={"a":1}

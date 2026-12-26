@@ -418,15 +418,19 @@ impl Fleet {
                             return None;
                         }
                         let prior_fail = w.attempts > 0 && &w.node == n;
-                        let confidence =
-                            (score.accepted + 2) * 100 / (score.accepted + score.failed + 3);
+                        // Success count alone must not starve a fresh worker.
+                        // Penalize observed failures, then spread equally reliable
+                        // work across the day's least-used eligible machines.
+                        let failure_rate = score.failed * 100 / (score.accepted + score.failed + 3);
                         Some((
                             (
                                 prior_fail,
                                 score.streak,
-                                100 - confidence,
-                                score.last_success,
-                                n,
+                                failure_rate,
+                                score.today(t),
+                                // Break equivalent bids in favor of the caller.
+                                // Never wait for a particular machine's next poll.
+                                n.as_str() != name,
                             ),
                             n,
                         ))
