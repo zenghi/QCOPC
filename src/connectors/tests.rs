@@ -1,0 +1,244 @@
+// Every HTTP test binds only an ephemeral loopback port. No real keys or posts.
+use super::*;
+use axum::{
+    http::{HeaderMap, Method, Uri},
+    response::{IntoResponse, Redirect, Response as MockResponse},
+    Json, Router,
+};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+
+const MODEL_KEY: &str = "mock-model-key";
+const PUBLISH_KEY: &str = "mock-publish-key";
+
+fn config(models: Option<&str>, publisher: Option<&str>) -> Result<Connectors> {
+    Connectors::configure(|name| {
+        Ok(match name {
+            "QCO_MODELS" => models,
+            "QCO_PUBLISH_URL" => publisher,
+            "QCO_PUBLISH_TOKEN" => publisher.map(|_| PUBLISH_KEY),
+            "DEMO_KEY" => Some(MODEL_KEY),
+            _ => None,
+        }
+        .map(str::to_owned))
+    })
+}
+
+fn model(label: &str, url: &str) -> Value {
+    json!({"label": label, "base_url":url, "model":"demo-model","key_env":"DEMO_KEY"})
+}
+
+fn draft() -> Value {
+    json!({"title":"示例标题","kind":"图文","body":"测试文案","asset":"产品近照"})
+}
+
+fn input() -> Value {
+    json!({"platform":"小红书","product":"样品","selling_points":"演示",
+        "audience":"测试人员","price_cents":1200,"draft":draft()})
+}
+
+struct Call {
+    path: String,
+    headers: HeaderMap,
+    body: Value,
+}
+
+struct Mock {
+    url: String,
+    calls: mpsc::UnboundedReceiver<Call>,
+    server: JoinHandle<()>,
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Mock {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (send, calls) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                let send = send.clone();
+                async move {
+                    assert_eq!(method, Method::POST);
+                    let path = uri.path().to_owned();
+                    let _ = send.send(Call {
+                        path: path.clone(),
+                        headers,
+                        body,
+                    });
+                    respond(&path).await
+                }
+            },
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { url, calls, server }
+    }
+    fn at(&self, suffix: &str) -> String {
+        format!("{}/{}", self.url, suffix)
+    }
+    fn next(&mut self) -> Call {
+        self.calls.try_recv().expect("expected one POST")
+    }
+}
+
+async fn respond(path: &str) -> MockResponse {
+    let accepted = json!({"published":true,"receipt_id":"post-001"});
+    match path {
+        "/valid/chat/completions" | "/reflect/chat/completions" | "/malformed/chat/completions" => {
+            let mut data = draft();
+            if path.starts_with("/reflect/") {
+                data["body"] = json!(MODEL_KEY);
+            }
+            if path.starts_with("/malformed/") {
+                data["title"] = json!(" ");
+            }
+            Json(json!({"choices":[{"message":{"content":data.to_string()},"finish_reason":"stop"}]})).into_response()
+        }
+        "/slow/chat/completions" => {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        "/ack" => (StatusCode::CREATED, Json(accepted)).into_response(),
+        "/pending" => (StatusCode::ACCEPTED, Json(accepted)).into_response(),
+        "/partial" => Json(json!({"published":true})).into_response(),
+        "/rejected" => Json(json!({"published":false})).into_response(),
+        "/conflicting" => Json(json!({"published":false, "receipt_id":"maybe"})).into_response(),
+        "/wrong-type" => Json(json!({"published":"true","receipt_id":"post-002"})).into_response(),
+        "/echo" => Json(json!({"published":true,"receipt_id":PUBLISH_KEY})).into_response(),
+        "/huge" => {
+            Json(json!({"published":true,"receipt_id":"post-002","data":"X".repeat(140000)}))
+                .into_response()
+        }
+        "/duplicate" => {
+            r#"{"published":false,"published":true,"receipt_id":"post-003"}"#.into_response()
+        }
+        "/redirect" => Redirect::temporary("/ack").into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{PUBLISH_KEY}:{MODEL_KEY}"),
+        )
+            .into_response(),
+    }
+}
+
+#[tokio::test]
+async fn offline_by_default() {
+    let c = config(None, None).unwrap();
+    assert!(c.labels().is_empty());
+    assert!(!c.can_publish());
+    assert_eq!(c.compose(input()).await.unwrap_err(), NO_MODEL);
+    assert!(c.publish("ID", input()).await.is_err());
+}
+
+#[tokio::test]
+async fn validates_endpoints_and_credentials_without_disclosing_secrets() {
+    for url in [
+        "http://example.com/v1",
+        "http://localhost.example.invalid",
+        "file:///foo",
+        "https://test:password@example.com",
+        "https://example.com?token=hidden",
+        "https://example.com/#secret",
+    ] {
+        assert!(config(None, Some(url)).is_err());
+        assert!(config(Some(&json!([model("demo", url)]).to_string()), None).is_err());
+    }
+    for url in [
+        "https://example.invalid/v1",
+        "http://localhost:4040",
+        "http://127.0.0.1:8000",
+        "http://[::1]",
+    ] {
+        assert!(config(None, Some(url)).unwrap().can_publish());
+    }
+    assert!(Connectors::configure(|k| Ok(
+        (k == "QCO_PUBLISH_TOKEN").then(|| PUBLISH_KEY.to_owned())
+    ))
+    .is_err());
+    let mut m = model("demo", "https://example.invalid");
+    assert!(config(Some(&json!([m, m]).to_string()), None).is_err());
+    m["key_env"] = json!("UNSET_KEY");
+    assert!(config(Some(&json!([m]).to_string()), None).is_err());
+    m["secret"] = json!(MODEL_KEY);
+    let err = config(Some(&json!([m]).to_string()), None).err().unwrap();
+    assert!(!format!("{err:?}").contains(MODEL_KEY));
+}
+
+#[tokio::test]
+async fn sequential_failover_on_timeout_error_bad_output_or_echo() {
+    let mut mock = Mock::start().await;
+    let models = json!([
+        model("超时", &mock.at("slow")),
+        model("故障", &mock.at("down/")),
+        model("空字段", &mock.at("malformed")),
+        model("泄露", &mock.at("reflect")),
+        model("正常", &mock.at("valid/chat/completions/")),
+    ]);
+    let mut c = config(Some(&models.to_string()), None).unwrap();
+    c.model_timeout = Duration::from_millis(300);
+    assert_eq!(c.labels(), ["超时", "故障", "空字段", "泄露", "正常"]);
+    let mut data = input();
+    data["cost_cents"] = json!(345);
+    data["draft"]["private"] = json!("private note");
+    let (actual, label) = c.compose(data).await.unwrap();
+    assert_eq!(label, "正常");
+    assert_eq!(serde_json::to_value(actual).unwrap(), draft());
+    for suffix in ["slow", "down", "malformed", "reflect", "valid"] {
+        let call = mock.next();
+        assert_eq!(call.path, format!("/{suffix}/chat/completions"));
+        assert_eq!(call.headers[AUTHORIZATION], format!("Bearer {MODEL_KEY}"));
+        assert_eq!(call.body["model"], "demo-model");
+        let message = call.body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(message).unwrap(), input());
+    }
+    assert!(mock.calls.is_empty());
+}
+
+#[tokio::test]
+async fn sends_job_once_and_requires_explicit_receipt() {
+    let mut mock = Mock::start().await;
+    let c = config(None, Some(&mock.at("ack"))).unwrap();
+    let data = json!({"job_id":"job-17","platform":"小红书","product":"样品","draft":draft()});
+    assert_eq!(c.publish("job-17", data.clone()).await.unwrap(), "post-001");
+    let call = mock.next();
+    assert_eq!(call.path, "/ack");
+    assert_eq!(call.headers[AUTHORIZATION], format!("Bearer {PUBLISH_KEY}"));
+    assert_eq!(call.headers["Idempotency-Key"], "job-17");
+    assert_eq!(call.body, data);
+    for path in [
+        "down",
+        "redirect",
+        "pending",
+        "partial",
+        "wrong-type",
+        "conflicting",
+        "duplicate",
+        "echo",
+        "huge",
+        "rejected",
+    ] {
+        let c = config(None, Some(&mock.at(path))).unwrap();
+        let err = c
+            .publish(&format!("job-{path}"), input())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            if path == "rejected" {
+                DECLINED
+            } else {
+                UNKNOWN
+            }
+        );
+        assert_eq!(mock.next().path, format!("/{path}"));
+        assert!(mock.calls.is_empty());
+    }
+    for invalid in ["", "bad\nkey", PUBLISH_KEY] {
+        assert!(c.publish(invalid, input()).await.is_err());
+    }
+    assert!(mock.calls.is_empty());
+}

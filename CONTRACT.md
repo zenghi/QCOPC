@@ -14,3 +14,6 @@
 - POST /api/pause 和 /api/goals/{id}/pause 传 {"paused":true}，恢复传 false。已发出的请求无法撤回。
 - POST /api/jobs/{id}/draft 仅 blocked 或 ready 的内容任务能发，传 Draft 四字段，触发再次质检；auto_publish 目标将按排期发出。unknown 不提供重发。
 - POST /api/goals/{id}/order 传 {"action":"confirm"} 创建本地订单，仅 qty>0 库存足且 quote 已完成，单价 max(毛利底价,客户出价或售价)，确认客户接受后操作，订单仅本地。之后传 {"action":"ship"} 标已发货，{"action":"collect","amount_cents":1234} 记录本次收款，附 request_id 推荐。goal.order 为 null 或 {unit_cents,total_cents,paid_cents,shipped:bool}。不对接银行、物流。
+- POST /api/goals/{id}/stock，传 {"stock":900,"reserved":200}。无订单时允许更正库存，自动复核报价、库存和未发出的排期。已确认订单后不可修改该快照。
+- 实际发布或登记回款时 `request_id` 必填。重试应沿用原值，禁止不同业务操作复用同一标识。
+- 默认内网模式只监听本机，参见 [工作节点](docs/worker.md) 与 [发布桥](docs/connectors.md)。
