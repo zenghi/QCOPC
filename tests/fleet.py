@@ -91,6 +91,7 @@ class Fleet(unittest.TestCase):
                  QCO_DATA_DIR=self.tmp.name,QCO_NODES=json.dumps(regs),
                  QCO_PUBLISH_TOKEN=self.keys["bridge"],QCO_PUBLISH_ACCOUNT="opctest",
                  QCO_PUBLISH_SCOPES=json.dumps({"Telegram":"tg:123:-456:0"}), QCO_PUBLISH_ALLOWLIST="Telegram",QCO_PUBLISH_URL=self.tools+"/posts")
+        env.update(getattr(self,"bridge_env",{}))
         self.srv=subprocess.Popen([smoke.BINARY],env=env,stdout=subprocess.PIPE)
         self.addCleanup(self.srv.stdout.close)
         self.addCleanup(stop,self.srv)

@@ -105,7 +105,11 @@ class Provider(BaseHTTPRequestHandler):
                 assert endpoint in ('sendVideo', 'sendPhoto')
                 assert 'multipart/form-data' in kind and b'-10011' in data and b'name="caption"' in data
                 if endpoint == 'sendVideo':
-                    assert MP4 in data and b'video/mp4' in data and b'name="video"' in data
+                    if hasattr(server,'uploads'):
+                        server.uploads['Telegram']=data
+                    else:
+                        assert MP4 in data
+                    assert b'video/mp4' in data and b'name="video"' in data
                 else:
                     assert PNG in data and b'image/png' in data and b'name="photo"' in data
             return 200, dict(ok=True, result=dict(message_id=10000+len(server.calls), chat=dict(id=chat)))
@@ -129,7 +133,12 @@ class Provider(BaseHTTPRequestHandler):
                         content='<p>Hello!</p>')
             return 200, [dict(id='42', type='mention', account=profile, status=note)]
         if endpoint == 'media':
-            assert self.command == 'POST' and PNG in data and b'name="file"' in data
+            assert self.command == 'POST' and b'name="file"' in data
+            if hasattr(server,'uploads'):
+                assert b'video/mp4' in data
+                server.uploads['Mastodon']=data
+            else:
+                assert PNG in data
             return 202, dict(id='991', url=None)
         if endpoint == '991':
             assert self.command == 'GET'

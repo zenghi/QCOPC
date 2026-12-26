@@ -75,6 +75,7 @@ python3 -B tests/emergency_browser.py
 python3 -B tests/fleet_browser.py
 python3 -B tests/studio.py
 QCO_TEST_MEDIA=1 python3 -B tests/fleet.py
+python3 -B tests/campaign.py
 
 # 原生运行包，解包验证推荐 Python 3.12+
 cargo build --release --locked --bins

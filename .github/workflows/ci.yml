@@ -12,12 +12,16 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    # Use a Playwright-supported OS and Python runtime for Chromium.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: |
           rustup update stable --no-self-update
           rustup component add clippy rustfmt
@@ -49,13 +53,14 @@ jobs:
           python3 tests/studio.py
           python3 tests/fleet_browser.py
           QCO_TEST_MEDIA=1 python3 tests/fleet.py
+          python3 tests/campaign.py
 
   packages:
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
