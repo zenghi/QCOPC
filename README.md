@@ -67,3 +67,7 @@ python3 tests/assignments.py
 ```
 
 可选的端到端界面测试需要 Python Playwright 和 Chromium。运行 `python3 -m playwright install chromium` 安装浏览器后执行 `python3 tests/browser.py`。可将 `QCO_TEST_IMAGES` 指向临时目录保存界面截图。以上测试使用独立临时目录和本机模拟接口，不需要真实业务凭证。
+
+### 构建运行包
+
+在仓库根目录执行 `cargo build --release --locked --bins`，再执行 `python3 scripts/package.py`。产物和 SHA-256 校验文件位于 `target/packages/`。打包清单仅包括三个可执行程序、公开说明文档、截图和适用的启动脚本，不打包运行数据。在 Windows 上可以将命令中的 `python3` 换为 `py`。
