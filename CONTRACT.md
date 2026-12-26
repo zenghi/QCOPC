@@ -17,3 +17,11 @@
 - POST /api/goals/{id}/stock，传 {"stock":900,"reserved":200}。无订单时允许更正库存，自动复核报价、库存和未发出的排期。已确认订单后不可修改该快照。
 - 实际发布或登记回款时 `request_id` 必填。重试应沿用原值，禁止不同业务操作复用同一标识。
 - 默认内网模式只监听本机，参见 [工作节点](docs/worker.md) 与 [发布桥](docs/connectors.md)。
+
+## 通用委派
+
+- `GET /api/state` 的 `assignments` 按新建时间倒序排列，每项包含 `id,request_id,kind,title,brief,stage,paused,attempts,detail,updated_at,model,plan,result,feedback`。其中 `model` 表示最近一次成功调用的模型标签，`attempts` 表示累计派发的阶段数。切换模型可能使实际 API 调用次数更高。
+- `POST /api/assignments` 代表允许将这项任务的资料和中间稿发给已配置的模型。示例请求为 `{"kind":"文档","title":"出库清单","brief":"说明拣货、核对和出现数量差异时的处理方法。","request_id":"example-01"}`。类别为开发、调研、文档或运营。标题限制 1 至 80 字，任务要求限制 1 至 8000 字。同一请求标识和相同参数可安全重试。
+- `POST /api/assignments/{id}/pause` 接受 `{"paused":true}` 或 `{"paused":false}`，全局暂停同样有效。已发出的调用可能完成。仅在 `blocked` 时可向 `POST /api/assignments/{id}/retry` 发送 `{}`。该操作重新授权当前模型配置，并从中断步骤继续。
+- 正常阶段为 `planning → writing → reviewing → done`。第一次未通过时自动进入 `revising → reviewing`。仍未通过、所有模型不可用、模型配置改变或连续中断时转 `blocked`。文字结果保留在 `result`，未完成的结果仍是草稿。主机重启后会从持久化步骤接续，在途调用可能再次计费。
+- 工作节点 API 唯独使用独立的节点令牌，返回精简的任务或确认结果，详见[工作节点](docs/worker.md)。

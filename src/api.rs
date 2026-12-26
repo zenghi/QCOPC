@@ -119,6 +119,9 @@ pub fn routes(state: Engine, tokens: Tokens) -> Router {
             "/api/state",
             get(async |State(e): State<Engine>| Json(e.snapshot())),
         )
+        .route("/api/assignments", post(assign))
+        .route("/api/assignments/{id}/pause", post(pause_assignment))
+        .route("/api/assignments/{id}/retry", post(retry_assignment))
         .route("/api/goals", post(create))
         .route("/api/pause", post(pause))
         .route("/api/goals/{id}/pause", post(pause_goal))
@@ -166,12 +169,11 @@ async fn create(State(e): State<Engine>, p: Input<Plan>) -> Response {
     after(
         &e,
         e.store.change(|l| {
-            l.create(
-                body(p)?,
-                !e.bridges.labels().is_empty(),
-                &e.allowed,
-                &e.target,
-            )
+            let plan = body(p)?;
+            if e.bridges.sensitive(&json!(plan)) {
+                return Err("请先移除资料中的访问凭证".into());
+            }
+            l.create(plan, &e.model_profile, &e.allowed, &e.target)
         }),
     )
 }
@@ -249,6 +251,48 @@ async fn stock(State(e): State<Engine>, Path(id): Path<String>, p: Input<Stock>)
         e.store.change(|l| {
             let s = body(p)?;
             l.stock(&id, s.stock, s.reserved)
+        }),
+    )
+}
+async fn assign(State(e): State<Engine>, p: Input<crate::assignments::Brief>) -> Response {
+    after(
+        &e,
+        e.store.change(|l| {
+            let brief = body(p)?;
+            if e.bridges.sensitive(&json!(brief)) {
+                return Err("请先移除委派中的访问凭证".into());
+            }
+            l.assign(brief, &e.model_profile)
+        }),
+    )
+}
+async fn pause_assignment(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    p: Input<Toggle>,
+) -> Response {
+    after(
+        &e,
+        e.store.change(|l| {
+            let item = l.assignment(&id)?;
+            item.paused = body(p)?.paused;
+            Ok(())
+        }),
+    )
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retry {}
+async fn retry_assignment(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    p: Input<Retry>,
+) -> Response {
+    after(
+        &e,
+        e.store.change(|l| {
+            body(p)?;
+            l.retry_assignment(&id, &e.model_profile)
         }),
     )
 }

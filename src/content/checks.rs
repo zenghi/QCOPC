@@ -314,3 +314,11 @@ pub(super) fn paragraphs(text: &str) -> String {
     }
     lines.join("\n")
 }
+
+/// General writing may discuss operations and costs. Only the privacy and
+/// hidden-control checks apply outside marketing copy.
+pub fn contains_private(text: &str) -> bool {
+    let mut flags = Flags::default();
+    flags.scan(text);
+    flags.private || flags.control
+}

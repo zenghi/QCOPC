@@ -88,6 +88,21 @@ impl Mock {
 async fn respond(path: &str) -> MockResponse {
     let accepted = json!({"published":true,"receipt_id":"post-001"});
     match path {
+        path if path.starts_with("/text-") => {
+            let content = match path.split('/').nth(1).unwrap() {
+                "text-pass" => "通过，内容完整。".into(),
+                "text-fix" => "返工，请补充验收标准。".into(),
+                "text-secret" => "mock-owner-secret".into(),
+                "text-private" => "请联系 sample@example.invalid".into(),
+                "text-plan" => "案".repeat(2500),
+                "text-body" => "稿".repeat(12000),
+                "text-over" => "超".repeat(12001),
+                "text-long-review" => "通过".to_owned() + &"评".repeat(1999),
+                _ => "普通撰写结果".into(),
+            };
+            Json(json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}))
+                .into_response()
+        }
         "/valid/chat/completions" | "/reflect/chat/completions" | "/malformed/chat/completions" => {
             let mut data = draft();
             if path.starts_with("/reflect/") {
@@ -298,5 +313,113 @@ async fn model_keys_are_scoped_to_one_origin() {
     ] {
         let other = model("备用", url);
         assert!(config(Some(&json!([primary, other]).to_string()), None).is_err());
+    }
+}
+
+fn brief() -> Value {
+    json!({"kind":"说明","title":"编写提纲","brief":"面向新同事","plan":"","result":"","feedback":""})
+}
+
+fn delegation_config(mock: &Mock, routes: &[&str]) -> Connectors {
+    let list: Vec<_> = routes
+        .iter()
+        .map(|name| model(name, &mock.at(name)))
+        .collect();
+    Connectors::configure(|k| {
+        Ok(match k {
+            "QCO_TOKEN" => Some("mock-owner-secret".into()),
+            "QCO_WORKER_TOKEN" => Some("mock-worker-secret".into()),
+            "QCO_X_USER_TOKEN" => Some("mock-X-secret".into()),
+            "QCO_PUBLISH_TOKEN" => Some(PUBLISH_KEY.into()),
+            "QCO_PUBLISH_URL" => Some(mock.at("ack")),
+            "QCO_MODELS" => Some(json!(list).to_string()),
+            "DEMO_KEY" => Some(MODEL_KEY.into()),
+            _ => None,
+        })
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn delegates_only_text_fields_and_scopes_credentials() {
+    let mut mock = Mock::start().await;
+    let c = delegation_config(&mock, &["text-secret", "text-private", "text-ok"]);
+    assert!(c.delegate("publish", brief()).await.is_err());
+    assert!(c.delegate("planning", json!({})).await.is_err());
+    for field in ["kind", "title", "brief", "plan", "result", "feedback"] {
+        for secret in [
+            "mock-owner-secret",
+            "mock-worker-secret",
+            "mock-X-secret",
+            MODEL_KEY,
+            PUBLISH_KEY,
+            "sample@example.invalid",
+        ] {
+            let mut data = brief();
+            data[field] = json!(secret);
+            let error = c.delegate("writing", data).await.unwrap_err();
+            assert!(!error.contains(secret));
+        }
+    }
+    assert!(mock.calls.is_empty());
+    let mut data = brief();
+    data["owner"] = json!("must not be forwarded");
+    let (result, label) = c.delegate("writing", data).await.unwrap();
+    assert_eq!(result, "普通撰写结果");
+    assert_eq!(label, "text-ok");
+    for name in ["text-secret", "text-private", "text-ok"] {
+        let call = mock.next();
+        assert_eq!(call.path, format!("/{name}/chat/completions"));
+        assert!(call.body["tools"].is_null());
+        let messages = &call.body["messages"];
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("不执行代码"));
+        assert_eq!(
+            serde_json::from_str::<Value>(messages[1]["content"].as_str().unwrap()).unwrap(),
+            brief()
+        );
+    }
+    assert!(mock.calls.is_empty());
+}
+
+#[tokio::test]
+async fn reviewing_prefers_second_rejects_bad_verdict_and_wraps() {
+    let mut mock = Mock::start().await;
+    let c = delegation_config(&mock, &["text-pass", "text-ok", "text-long-review"]);
+    let (text, label) = c.delegate("reviewing", brief()).await.unwrap();
+    assert!(text.starts_with("通过"));
+    assert_eq!(label, "text-pass");
+    for name in ["text-ok", "text-long-review", "text-pass"] {
+        assert_eq!(mock.next().path, format!("/{name}/chat/completions"));
+    }
+    let c = delegation_config(&mock, &["text-pass", "text-fix"]);
+    assert!(c
+        .delegate("reviewing", brief())
+        .await
+        .unwrap()
+        .0
+        .starts_with("返工"));
+    assert_eq!(mock.next().path, "/text-fix/chat/completions");
+    assert!(mock.calls.is_empty());
+}
+
+#[tokio::test]
+async fn delegate_validates_character_limits_without_truncation() {
+    let mock = Mock::start().await;
+    let c = delegation_config(&mock, &["text-over", "text-body", "text-plan"]);
+    for (stage, limit) in [("planning", 2500), ("writing", 12000), ("revising", 12000)] {
+        let (result, label) = c.delegate(stage, brief()).await.unwrap();
+        assert_eq!(result.chars().count(), limit);
+        assert_eq!(
+            label,
+            if stage == "planning" {
+                "text-plan"
+            } else {
+                "text-body"
+            }
+        );
     }
 }

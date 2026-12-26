@@ -18,6 +18,7 @@ const clock = (seconds, date = true) => {
 const uid = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
 const glyph = {
   home:'M15.2 12A3.2 3.2 0 1 1 8.8 12a3.2 3.2 0 1 1 6.4 0ZM21.5 14Q22 18 17 18Q10 18 4 12Q-1 6 5 5Q12 4 19 10M10 3Q15 0 15 7Q15 14 10 20Q5 25 5 18M21 6a2 2 0 1 1-4 0a2 2 0 1 1 4 0Z',
+  desk:'M6 5H4v16h16V5h-2M8 3h8v4H8ZM8 12h8M8 16h5',
   agent:'m2 7 10-5 10 5-10 5-10-5Zm0 5 10 5 10-5M2 17l10 5 10-5',
   rules:'M3 6h4m5 0h9M3 18h9m5 0h4M7 6a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0ZM12 18a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Z',
   media:'M4 8h6l9-5v18l-9-5H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2ZM6 16l2 5h3l-1-5M22 10v4',
@@ -41,7 +42,7 @@ const glyph = {
 };
 const icon = (name, size=20) => `<svg width="${size}" height="${size}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${name==='more'?3.4:1.75}" stroke-linecap="round" stroke-linejoin="round"><path d="${glyph[name]}"/></svg>`;
 const logo = '<span class="logo"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><path fill="#c5d1ff" d="M5 9h7l8 9-8 9H5l8-9z"/><path d="M15 9h7l8 9-8 9h-7l8-9z" fill="white"/></svg></span><b>QCOPC</b>';
-const pages = {home:'自动经营',agent:'Agent 调度',rules:'经营规则',media:'宣发与获客',sales:'销售与履约',history:'经营复盘',devices:'设备与云'};
+const pages = {home:'自动经营',agent:'Agent 调度',desk:'通用委派',rules:'经营规则',media:'宣发与获客',sales:'销售与履约',history:'经营复盘',devices:'设备与云'};
 const statuses = {
   queued:['等待派工','quiet'], running:['执行中','blue'], review:['质检中','blue'], scheduled:['已排期','blue'],
   publishing:['发布中','blue'], ready:['已验收','mint'], done:['已完成','mint'], published:['已发布','mint'],
@@ -123,9 +124,13 @@ async function request(endpoint, data) {
 function accept(data, force=false){
   const version=JSON.stringify(data);
   const changed=force||version!==lastVersion||offline||authNeeded;
-  snapshot=data;lastVersion=version;authNeeded=offline=false;
+  snapshot=data;snapshot.assignments??=[];lastVersion=version;authNeeded=offline=false;
   if(!getGoal())selected=data.goals[0]?.id||'';
-  if(changed)render();
+  if(changed){
+    render();
+    const detail=sheet.open&&sheet.querySelector('[data-assignment]');
+    if(detail)showAssignment(detail.dataset.assignment,true);
+  }
 }
 async function refresh(login=false){
   if((loading&&!login)||changing||(authNeeded&&!login))return;
@@ -168,11 +173,13 @@ function render(){
   const goal=getGoal(), jobs=getJobs(), events=snapshot.events.filter(e=>e.goal_id===selected||!e.goal_id);
   const counts={done:jobs.filter(finished).length, pending:jobs.filter(alertJob).length, active:jobs.filter(j=>!finished(j)&&!alertJob(j)).length};
   const overview=page==='home'&&snapshot.goals.length>1;
-  const paused=snapshot.paused||(overview?snapshot.goals.every(g=>g.paused):page!=='devices'&&goal?.paused);
-  const active=overview?snapshot.jobs.some(j=>!alertJob(j)&&!finished(j)):counts.active;
-  const banner=offline?'已断开':snapshot.paused?'已全局暂停':paused?'目标已暂停':!goal?'已就绪':active?'托管运行中':'托管已开启';
-  const content=goal||page==='devices' ? ({home,agent,rules,media,sales,history:recap,devices})[page](goal,jobs,events,counts) : home(null,[],[],counts);
-  const selector=goal&&!overview&&page!=='devices'?`<div class="scope">${icon('target',18)}
+  const standalone=page==='desk'||page==='devices';
+  const hasWork=page==='desk'||(page==='home'&&snapshot.assignments.length);
+  const paused=snapshot.paused||(!standalone&&!hasWork&&(overview?snapshot.goals.every(g=>g.paused):goal?.paused));
+  const active=(hasWork&&snapshot.assignments.some(a=>workActive(a)&&!a.paused))||(!standalone&&(overview?snapshot.jobs.some(j=>!alertJob(j)&&!finished(j)):counts.active));
+  const banner=offline?'已断开':snapshot.paused?'已全局暂停':paused?'目标已暂停':!goal&&!snapshot.assignments.length?'已就绪':active?'托管运行中':'托管已开启';
+  const content=goal||standalone ? ({home,agent,desk,rules,media,sales,history:recap,devices})[page](goal,jobs,events,counts) : home(null,[],[],counts);
+  const selector=goal&&!overview&&!standalone?`<div class="scope">${icon('target',18)}
     <select aria-label="切换目标" id="goal-picker">${snapshot.goals.map(g=>`<option value="${esc(g.id)}" ${g.id===selected?'selected':''}>${esc(g.title)}${snapshot.goals.length>1?' · '+clock(g.created_at):''}${g.paused?' · 暂停':''}</option>`).join('')}</select>${icon('down',16)}</div>`:'';
   document.title=pages[page]+' · QCOPC';
   app.innerHTML=`<aside>
@@ -184,12 +191,12 @@ function render(){
   </aside><main><div class="view">
     <header><div class="heading"><h1>${pages[page]}</h1><span class="mode ${paused||offline?'paused':''}"><i></i>${banner}</span></div>
     <div class="controls">
-    ${btn('new','新建目标','btn primary','plus')}
+    ${page==='desk'?btn('delegate','新建委派','btn primary','plus'):btn('new','新建目标','btn primary','plus')}
     ${btn('pause',snapshot.paused?'恢复全部':'暂停全部','btn',snapshot.paused?'play':'pause','',snapshot.paused?'aria-label="恢复全部"':'aria-label="暂停全部"')}
     </div></header>
     ${offline?'<div class="warning">服务断线，以下为最后一次同步的记录。正在重连…</div>':''}
     ${selector}
-    ${content}</div></main><nav class="bottomnav">${['home','agent','media','sales'].map(k=>navLink(k,true)).join('')}${btn('more','<span>更多</span>','navitem'+(['history','devices','rules'].includes(page)?' active':''),'more')}</nav>`;
+    ${content}</div></main><nav class="bottomnav">${['home','agent','media','sales'].map(k=>navLink(k,true)).join('')}${btn('more','<span>更多</span>','navitem'+(['history','devices','rules','desk'].includes(page)?' active':''),'more')}</nav>`;
 }
 function empty(text='暂无记录'){return '<div class="empty">'+esc(text)+'</div>'}
 function section(title,symbol,body,action='',cls=''){
@@ -222,23 +229,27 @@ function home(g,jobs,events){
   const paused=new Set(all.filter(goal=>goal.paused).map(goal=>goal.id));
   const alerts=snapshot.jobs.filter(alertJob);
   const active=snapshot.jobs.filter(j=>!finished(j)&&!alertJob(j));
-  const waiting=snapshot.paused||active.some(j=>paused.has(j.goal_id));
-  const headline=offline?'正在恢复连接':!g?'把目标交给 AI 团队':snapshot.paused?'所有目标已暂停':alerts.length?alerts.length+' 项需要你处理':paused.size===all.length?'目标已暂停':active.some(j=>!paused.has(j.goal_id))?'任务正在自主推进':waiting?'任务等待恢复':'目前无需你处理';
-  const stats=g?`<div class="metrics">${metric('已完成',snapshot.jobs.filter(finished).length)}${metric(waiting?'待推进':'推进中',active.length)}${metric('待处理',alerts.length)}</div>`:
+  const work=workCounts();
+  const priority=work.pending+alerts.length;
+  const hasWork=snapshot.assignments.length>0, busy=active.some(j=>!paused.has(j.goal_id))||work.active>0;
+  const waiting=snapshot.paused||work.paused||active.some(j=>paused.has(j.goal_id));
+  const headline=offline?'正在恢复连接':!g&&!hasWork?'把目标交给 AI 团队':snapshot.paused?'全部任务已暂停':priority?priority+' 项需要你处理':busy?'任务正在自主推进':waiting?'任务等待恢复':!hasWork&&paused.size===all.length?'目标已暂停':'目前无需你处理';
+  const stats=g||hasWork?`<div class="metrics">${metric('已完成',snapshot.jobs.filter(finished).length+work.done)}${metric(waiting?'待推进':'推进中',active.length+work.active+work.paused)}${metric('待处理',priority)}</div>`:
     `<p class="lead">一次交代商品、利润底线和渠道。工作台自动核对库存、测算报价、生成内容并质检。</p>
       <div class="heroactions">${btn('new','设定经营目标','btn primary','plus')}${btn('demo','体验示例','btn','play')}</div>
       <div class="safety">${icon('shield',15)}示例使用模板，不会对外发布或扣费</div>`;
-  const goalMenu=overview?`<div class="goaltext overview"><strong>全部经营目标</strong><span>共 ${all.length} 个目标　·　${snapshot.paused?all.length:paused.size} 个暂停　·　${all.filter(goal=>goal.order).length} 笔订单</span></div>`:
+  const goalMenu=hasWork?`<div class="goaltext"><strong>全部工作</strong><span>${all.length} 个经营目标　·　${snapshot.assignments.length} 项通用委派</span></div>`:overview?`<div class="goaltext overview"><strong>全部经营目标</strong><span>共 ${all.length} 个目标　·　${snapshot.paused?all.length:paused.size} 个暂停　·　${all.filter(goal=>goal.order).length} 笔订单</span></div>`:
     g?`<div class="goaltext"><strong>${esc(g.title)}</strong><span>预算 ${money(g.budget_cents)}　·　毛利底线 ${g.margin_pct}%</span></div>`:'<span class="eyebrow">QCOPC　/　自主经营</span>';
-  const action=alerts.length?btn('alerts','查看全部异常','btn amberbtn','warning'):overview?btn('goals','查看全部目标 '+icon('right',16),'subbtn'):btn('page','查看 Agent 调度 '+icon('right',16),'subbtn','','agent');
+  const action=priority?btn('alerts','查看全部异常','btn amberbtn','warning'):!g&&hasWork?btn('page','查看委派进度 '+icon('right',16),'subbtn','','desk'):overview?btn('goals','查看全部目标 '+icon('right',16),'subbtn'):btn('page','查看 Agent 调度 '+icon('right',16),'subbtn','','agent');
   const names=new Map(all.map(goal=>[goal.id,goal.title]));
   const recent=overview?snapshot.events.slice(0,6).map(e=>({...e,message:[names.get(e.goal_id),e.message].filter(Boolean).join(' · ')})):events.slice(0,6);
   return `<section class="hero">
     <img class="orbit" src="/orbit.svg" alt="">
     <div class="herotext">${goalMenu}<h2>${headline}</h2>${stats}
-    ${g?action:''}</div></section>`+
+    ${g||hasWork?action:''}</div></section>`+
+    (hasWork?section('通用委派','desk',workMetrics(work),btn('page','查看委派 '+icon('right',16),'subbtn','','desk')):'')+
     (overview?section('目标进度','target',goalRows(5),all.length>5?btn('goals','全部 '+all.length+' 个 '+icon('right',16),'subbtn'):''):'')+
-    (g?section('最近处理记录','agent',logRows(recent),overview?'':btn('page','全部记录 '+icon('right',16),'subbtn','','history')) :
+    (g?section('最近处理记录','agent',logRows(recent),overview?'':btn('page','全部记录 '+icon('right',16),'subbtn','','history')) : hasWork?'':
       section('设定一次，自动推进','agent',`<div class="features">
        ${[['media','多平台宣发','按渠道生成标题、文案和素材建议。'],['sales','销售与履约','核对可用库存，按毛利底线测算报价。'],['shield','独立验收','自动检查和修复，仅把异常留给你。']].map(([i,t,d])=>`<div><div class="featureicon">${icon(i)}</div><b>${t}</b><p>${d}</p></div>`).join('')}</div>`));
 }
@@ -325,6 +336,104 @@ function recap(g,jobs,events,counts){
   return section('当前目标','history',`<div class="metrics money">${metric('下达任务',jobs.length)}${metric('已验收与完成',counts.done)}${metric('平台发布',done,'份')}</div>`,stamp(clock(g.created_at)+' 创建'))+
     section('执行记录','clock',logRows(events,true));
 }
+
+// General assignments are independent of products and channel publishing.
+const stages={
+  planning:'拆解任务',writing:'撰写中',reviewing:'复核中',
+  revising:'修改中',done:'已交付',blocked:'待处理'
+};
+const workActive=a=>!['blocked','done'].includes(a.stage);
+function workCounts(){
+  const counts={done:0,active:0,paused:0,pending:0};
+  for(const a of snapshot.assignments){
+    if(a.stage==='done')counts.done++;
+    else if(a.stage==='blocked')counts.pending++;
+    else if(snapshot.paused||a.paused)counts.paused++;
+    else counts.active++;
+  }
+  return counts;
+}
+function workMetrics(c){
+  return `<div class="metrics money">${metric('进行中',c.active)}${metric('待处理',c.pending)}${metric('已交付',c.done)}</div>`+
+    (c.paused?`<p>另有 ${c.paused} 项已暂停</p>`:'');
+}
+function workTag(a){
+  if(workActive(a)&&(a.paused||snapshot.paused))return stamp('已暂停');
+  return stamp(stages[a.stage]||'处理中',a.stage==='blocked'?'amber':a.stage==='done'?'mint':'blue');
+}
+function workRows(tasks){
+  return tasks.length?`<div class="goalrows">${tasks.map(a=>`
+    <button data-action="work" data-id="${esc(a.id)}">
+      <div><b>${esc(a.title)}</b><p>${esc(a.kind)} · ${clock(a.updated_at)} · ${esc(a.detail)}</p></div>
+      <span class="sub">${a.attempts} 轮</span>${workTag(a)}${icon('right',16)}
+    </button>`).join('')}</div>`:empty('暂无委派。可从需求分析、资料整理、文档起草或运营方案开始。');
+}
+function desk(){
+  const tasks=snapshot.assignments.slice().sort((a,b)=>Number(b.stage==='blocked')-Number(a.stage==='blocked')||b.updated_at-a.updated_at);
+  const model=snapshot.models.length?snapshot.models.join('、'):'尚未配置模型，可在「设备与云」查看接入状态。';
+  const list=workRows(tasks);
+  return section('文字任务','desk',
+    `<p class="hint">交代目标、资料和交付要求。Agent 自动拆解、撰写、复核并修订，只交付文字，不浏览网页、不运行代码。</p>
+    ${workMetrics(workCounts())}<p>可用模型　${esc(model)}</p>`,
+    btn('page','设备与云 '+icon('right',16),'subbtn','','devices'))+
+    section('委派记录','agent',list)+
+    section('经营日报','history','<p class="report-note">按此设备日期汇总已有记录、待处理事项和订单余额。仅在浏览器内生成，不发送给模型。</p>',btn('daily','导出日报','btn small','download'));
+}
+function newAssignment(){
+  if(!snapshot.models.length){
+    openSheet('新建委派',`<p>服务器尚未配置模型。接入后即可提交开发、调研、文档或运营类文字任务。</p>
+      <div class="actions">${btn('page','查看接入状态','btn','devices','devices')}${btn('daily','导出本地日报','btn primary','download')}</div>`);
+    return;
+  }
+  openSheet('新建委派',`<form id="assignment" data-request="${uid()}" data-models="${esc(JSON.stringify(snapshot.models))}">
+    <div class="work-kinds">${['开发','调研','文档','运营'].map((kind,i)=>`<label><input type="radio" name="kind" value="${kind}" ${i===0?'checked':''}>${kind}</label>`).join('')}</div>
+    ${field('title','标题','','required maxlength="80" placeholder="例如 制定客户回访方案"')}
+    <label class="field">任务要求<textarea rows="7" required maxlength="8000" name="brief" placeholder="交代背景、可用资料、交付格式和验收标准。请勿填写密钥或敏感个人信息。"></textarea></label>
+    <p class="hint">只交付文字，不浏览网页、不运行代码。模型会根据你提供的材料起草并复核，调用可能产生费用。${snapshot.paused?'全局暂停中，恢复后开始执行。':''}</p>
+    <label class="check"><input required name="consent" type="checkbox"><span>同意将本次类别、标题、任务要求及中间稿发送给已配置的模型（${esc(snapshot.models.join('、'))}）。</span></label>
+    <button class="btn primary block" type="submit">确认并委派 ${icon('arrow')}</button></form>`,true);
+}
+function showAssignment(id,refreshing=false){
+  const a=snapshot.assignments.find(item=>item.id===id);
+  if(!a)return;
+  const old=sheet.querySelector('[data-assignment]');
+  if(refreshing&&old?.dataset.version===JSON.stringify([a.updated_at,a.stage,a.attempts,a.paused,snapshot.paused,snapshot.models]))return;
+  const scroll=refreshing?sheet.scrollTop:0;
+  const toggle=workActive(a)?btn('workPause',a.paused?'恢复委派':'暂停委派','btn small',a.paused?'play':'pause',id):'';
+  const retry=a.stage==='blocked'?btn('workRetry','重新委派','btn small primary','play',id,snapshot.models.length?'':'disabled'):'';
+  const delivery=a.result?`<div class="actions">${btn('workCopy','复制文字','btn small','copy',id)}${btn('workExport','导出文本','btn small','download',id)}</div>`:'';
+  const blocks=[[a.stage==='done'?'交付内容':'当前草稿',a.result],['复核反馈',a.feedback],['任务计划',a.plan],['原始要求',a.brief]];
+  openSheet('委派详情',`<div data-assignment="${esc(id)}">
+    <div class="split"><b>${esc(a.title)}</b>${workTag(a)}</div>
+    <p>${esc(a.kind)} · ${esc(a.model||'待分配')} · ${a.attempts} 轮 · ${clock(a.updated_at)}</p>
+    <p class="hint">${esc(a.detail)}</p>
+    ${toggle}${retry}${delivery}
+    ${blocks.filter(([,v])=>v).map(([title,value])=>`<h3 class="work-heading">${title}</h3><div class="work-text">${esc(value)}</div>`).join('')}
+  </div>`,true);
+  sheet.querySelector('[data-assignment]').dataset.version=JSON.stringify([a.updated_at,a.stage,a.attempts,a.paused,snapshot.paused,snapshot.models]);
+  sheet.scrollTop=scroll;
+}
+function dailyReport(){
+  const now=new Date(),date=now.toLocaleDateString('zh-CN');
+  const today=s=>new Date(s*1000).toDateString()===now.toDateString();
+  const c=workCounts(),g=snapshot.goals;
+  const names=new Map(g.map(v=>[v.id,v.title]));
+  const issues=snapshot.jobs.filter(alertJob).map(j=>[names.get(j.goal_id),taskName(j),j.detail].join(' · '));
+  for(const a of snapshot.assignments.filter(a=>a.stage==='blocked'))issues.push([a.kind,a.title,a.detail].join(' · '));
+  const list=snapshot.events.filter(e=>today(e.at)).map(e=>[clock(e.at,false),names.get(e.goal_id),e.message].filter(Boolean).join(' · '));
+  const orders=g.filter(v=>v.order);
+  const text=[
+    'QCOPC 经营日报　'+date,
+    '截至 '+now.toLocaleTimeString('zh-CN')+'，仅汇总工作台当前可见记录。',
+    '经营目标　'+g.length+' 个，今日新增 '+g.filter(v=>today(v.created_at)).length+' 个',
+    '通用委派　进行中 '+c.active+' / 暂停 '+c.paused+' / 待处理 '+c.pending+' / 已交付 '+c.done,
+    '订单余额　'+orders.length+' 笔订单，累计待收 '+money(orders.reduce((sum,v)=>sum+v.order.total_cents-v.order.paid_cents,0)),
+    '','待处理事项',...(issues.length?issues:['无']),
+    '','今日经营记录',...(list.length?list:['暂无记录'])
+  ].join('\n');
+  saveText('经营日报-'+date,text);
+}
+
 function devices(){
   const nodes=[{name:'调度服务所在设备',online:!offline,local:true},...snapshot.workers];
   const list=nodes.map(w=>`<div class="device">
@@ -453,13 +562,19 @@ function exportDrafts(){
     const d=j.draft;
     return [j.platform+' · '+(statuses[j.status]?.[0]||'未知状态')+' · '+clock(j.due_at),d.kind,d.title,d.body,'素材要求　'+d.asset,j.receipt?'回执　'+j.receipt:''].join('\n\n');
   }).join('\n────────────\n\n');
+  saveText(g.product,text);
+}
+function saveText(name,text){
   const url=URL.createObjectURL(new Blob(['\uFEFF'+text],{type:'text/plain;charset=utf-8'}));
-  const link=document.createElement('a');link.download='QCOPC-'+g.product.replace(/[^\u4e00-\u9fffa-z0-9-]/gi,'_')+'.txt';
+  const link=document.createElement('a');link.download='QCOPC-'+name.slice(0,64).replace(/[^\u4e00-\u9fffa-z0-9-]/gi,'_')+'.txt';
   link.href=url;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
 }
 async function copyDraft(el){
   const f=sheet.querySelector('#draft');
   const text=f.elements.title.value+'\n\n'+f.elements.body.value;
+  copyText(text,el,f);
+}
+async function copyText(text,el,f){
   try{await navigator.clipboard.writeText(text);el.textContent='已复制'}
   catch{
     const area=document.createElement('textarea');area.value=text;area.readOnly=true;f.append(area);area.select();
@@ -477,6 +592,12 @@ document.addEventListener('submit',event=>{
       token=form.get('token').trim();
       try{sessionStorage.setItem('qcopcToken',token)}catch{}
       refresh(true);break;
+    case 'assignment':{
+      const title=form.get('title').trim(),brief=form.get('brief').trim();
+      if(!title||!brief)return warn('请填写标题和任务要求。');
+      if(!form.has('consent')||!snapshot.models.length||f.dataset.models!==JSON.stringify(snapshot.models))return warn('请核对模型配置并重新授权。');
+      act('assignments',{title,brief,kind:form.get('kind'),request_id:f.dataset.request},'已加入委派队列');break;
+    }
     case 'create':submitGoal(f);break;
     case 'stock':{
       const stock=+form.get('stock'), reserved=+form.get('reserved');
@@ -509,6 +630,21 @@ document.addEventListener('click',event=>{
     case 'logout':forget();break;
     case 'sync':case 'retry':refresh();break;
     case 'page':go(id);break;
+    case 'delegate':newAssignment();break;
+    case 'work':showAssignment(id);break;
+    case 'daily':dailyReport();break;
+    case 'workPause':case 'workRetry':case 'workCopy':case 'workExport':{
+      const a=snapshot.assignments.find(v=>v.id===id);
+      if(!a)return warn('委派记录已更新，请重新打开。');
+      const url='assignments/'+idPath(id);
+      if(action==='workPause'&&workActive(a)){
+        act(url+'/pause',{paused:!a.paused},a.paused?'已恢复委派':'已暂停后续步骤，在途请求无法撤回');
+      }else if(action==='workRetry'&&a.stage==='blocked'&&snapshot.models.length){
+        if(confirm('确认将标题、任务要求及已有工作内容再次交给配置的模型处理？'))act(url+'/retry',{},'委派已重新排队');
+      }else if(a.result&&action==='workCopy')copyText(a.result,el,sheet.querySelector('[data-assignment]'));
+      else if(a.result&&action==='workExport')saveText(a.title,a.result);
+      break;
+    }
     case 'new':createForm();break;
     case 'example':createForm(demoGoal());break;
     case 'demo':act('goals',demoGoal(),'示例目标已创建，使用本地模板',true);break;
@@ -527,7 +663,11 @@ document.addEventListener('click',event=>{
     case 'switch':selected=id;jobFilter='all';go('agent');break;
     case 'alerts':{
       const names=new Map(snapshot.goals.map(g=>[g.id,g.title]));
-      openSheet('全部待处理任务',jobRows(snapshot.jobs.filter(alertJob).map(j=>({...j,goalTitle:names.get(j.goal_id)}))),true);break;
+      const jobs=snapshot.jobs.filter(alertJob).map(j=>({...j,goalTitle:names.get(j.goal_id)}));
+      const work=snapshot.assignments.filter(a=>a.stage==='blocked');
+      const activities=jobs.length?jobRows(jobs):'';
+      const assignments=work.length?'<h3 class="work-heading">通用委派</h3>'+workRows(work):'';
+      openSheet('全部待处理任务',activities+assignments,true);break;
     }
     case 'job':jobSheet(id);break;
     case 'stock':editStock(id);break;

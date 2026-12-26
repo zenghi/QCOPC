@@ -6,6 +6,7 @@ mod checks;
 mod prices;
 mod templates;
 
+pub use self::checks::contains_private;
 pub use self::prices::inspect_price;
 pub use self::templates::generate;
 

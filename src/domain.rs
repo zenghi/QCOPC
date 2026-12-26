@@ -210,6 +210,8 @@ pub struct Goal {
     // Preserve the original inputs for create-command idempotency after a stock refresh.
     #[serde(default)]
     pub initial_stock: Option<(i64, i64)>,
+    #[serde(default)]
+    pub model_profile: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Order {
@@ -304,6 +306,8 @@ pub struct Event {
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Ledger {
+    #[serde(default)]
+    pub assignments: Vec<crate::assignments::Assignment>,
     pub paused: bool,
     pub goals: Vec<Goal>,
     pub jobs: Vec<Job>,
@@ -326,7 +330,7 @@ impl Ledger {
     pub fn create(
         &mut self,
         mut plan: Plan,
-        models: bool,
+        model_profile: &str,
         allowed: &[String],
         target: &str,
     ) -> Validation<()> {
@@ -346,7 +350,7 @@ impl Ledger {
                 return check(initial == plan, "同一请求标识对应不同的方案");
             }
         }
-        plan.validate(models, allowed)?;
+        plan.validate(!model_profile.is_empty(), allowed)?;
         if plan.auto_publish {
             check(
                 !target.is_empty() && plan.publish_target == target,
@@ -368,6 +372,11 @@ impl Ledger {
             id: id(),
             created_at: now(),
             initial_stock: Some((plan.stock, plan.reserved)),
+            model_profile: if plan.use_models {
+                model_profile.into()
+            } else {
+                String::new()
+            },
             plan,
             paused: false,
             order: None,

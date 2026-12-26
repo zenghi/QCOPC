@@ -20,6 +20,7 @@ pub struct Engine {
     pub bridges: Connectors,
     pub allowed: Vec<String>,
     pub target: String,
+    pub model_profile: String,
     workers: Arc<Mutex<BTreeMap<String, i64>>>,
 }
 #[derive(Deserialize)]
@@ -67,6 +68,7 @@ impl Engine {
         };
         Self {
             store: Arc::new(store),
+            model_profile: bridges.model_profile(),
             bridges,
             allowed,
             target,
@@ -92,7 +94,7 @@ impl Engine {
                 let map=j.as_object_mut().unwrap();map.remove("lease");map.remove("expires");
             }
             json!({"paused":l.paused,"platforms":content::PLATFORMS,"models":self.bridges.labels(),
-                "publishable":self.allowed,"publish_target":self.target,"workers":workers,"goals":l.goals,"jobs":jobs,"events":l.events})
+                "publishable":self.allowed,"publish_target":self.target,"workers":workers,"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
         })
     }
     pub fn claim(&self, name: &str) -> Validation<Value> {
@@ -439,7 +441,17 @@ impl Engine {
         }
         let mut draft = local_draft(&p, &job.platform);
         let mut model = "本地模板".to_string();
-        if p.use_models && p.safe_input() && content::inspect(&job.platform, &draft).is_empty() {
+        let approved = p.use_models
+            && !self.model_profile.is_empty()
+            && self.store.read(|l| {
+                l.goals
+                    .iter()
+                    .any(|g| g.id == job.goal_id && g.model_profile == self.model_profile)
+            });
+        if p.use_models && !approved {
+            model = "本地模板（模型配置已变化）".into();
+        }
+        if approved && p.safe_input() && content::inspect(&job.platform, &draft).is_empty() {
             let mut input = public_input(&p, &job);
             input["draft"] = json!(draft);
             if let Ok(Ok((result, label))) =

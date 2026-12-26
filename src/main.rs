@@ -82,15 +82,28 @@ async fn main() -> Result<()> {
         allowed,
         target,
     );
+    app.recover_assignments(true).map_err(anyhow::Error::msg)?;
     app.recover(true).map_err(anyhow::Error::msg)?;
     let socket = tokio::net::TcpListener::bind(addr)
         .await
         .context("监听失败，检查 QCO_BIND 和端口占用")?;
-    println!("QCOPC · http://{}", socket.local_addr()?);
+    let bound = socket.local_addr()?;
+    println!("QCOPC · http://{bound}");
+    // Only the optional portable launcher opts in. Never open a server
+    // unless this very process acquired the loopback listener.
+    #[cfg(windows)]
+    if bound.ip().is_loopback() && env::var("QCO_OPEN_BROWSER").as_deref() == Ok("1") {
+        let _ = std::thread::spawn(move || {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("http://{bound}/"))
+                .status();
+        });
+    }
     if tokens.owner.is_none() {
         println!("仅本机访问，设置 QCO_TOKEN 可启用身份验证。")
     }
     tokio::spawn(app.clone().run());
+    tokio::spawn(app.clone().run_assignments());
     axum::serve(socket, routes(app, tokens))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
