@@ -104,8 +104,9 @@ impl Connectors {
     fn configure(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
         // Validate the actual values, not just names. A second environment variable
         // can refer to the same secret. No privileged token belongs in a model header.
-        const RESERVED: [&str; 4] = [
+        const RESERVED: [&str; 5] = [
             "QCO_TOKEN",
+            "QCO_ERP_IMPORT_TOKEN",
             "QCO_WORKER_TOKEN",
             "QCO_PUBLISH_TOKEN",
             "QCO_X_USER_TOKEN",
@@ -145,6 +146,10 @@ impl Connectors {
             );
             ensure!(
                 !cfg.key_env.is_empty()
+                    && !cfg
+                        .key_env
+                        .to_ascii_uppercase()
+                        .starts_with("QCO_NODE_KEY_")
                     && !cfg.key_env.starts_with(|c: char| c.is_ascii_digit())
                     && cfg
                         .key_env
@@ -212,6 +217,19 @@ impl Connectors {
         Ok(connectors)
     }
 
+    pub(crate) fn reserve_node_secret(&mut self, key: &str) -> Result<()> {
+        ensure!(
+            !self.contains_secret(key)
+                && !self.models.iter().any(|m| m.label.contains(key)
+                    || m.model.contains(key)
+                    || m.endpoint.url.as_str().contains(key)),
+            "节点令牌必须独立且不得出现在模型配置"
+        );
+        let mut secrets = self.protected.to_vec();
+        secrets.push(key.to_string());
+        self.protected = secrets.into();
+        Ok(())
+    }
     pub fn labels(&self) -> Vec<String> {
         self.models.iter().map(|m| m.label.clone()).collect()
     }

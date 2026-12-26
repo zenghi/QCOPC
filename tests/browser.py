@@ -41,7 +41,7 @@ def run(page, url, token):
     capture("home")
     for width in (320, 390, 768, 1280):
         page.set_viewport_size({"width": width, "height": 850})
-        for route in ("agent", "desk", "media", "rules", "history", "sales", "devices", "home"):
+        for route in ("agent", "desk", "erp", "media", "rules", "history", "sales", "devices", "home"):
             visit(route)
             if width in (390, 1280) and route in ("home", "media", "agent"):
                 capture(route + "-" + str(width))
@@ -70,7 +70,7 @@ def run(page, url, token):
     report = download.value.path().read_text(encoding="utf-8-sig")
     assert "经营日报" in report and "196,000" in report
     assert not failures, failures
-    print("Browser: owner login, four widths, eight pages, export, order, receipt and pause OK")
+    print("Browser: owner login, four widths, nine pages, export, order, receipt and pause OK")
 
 
 if __name__ == "__main__":

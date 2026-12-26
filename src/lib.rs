@@ -5,4 +5,6 @@ pub mod connectors;
 pub mod content;
 pub mod domain;
 pub mod engine;
+pub mod erp;
+pub mod fleet;
 pub mod store;

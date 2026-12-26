@@ -1,0 +1,643 @@
+//! Capability based scheduling for trusted, outbound-only production nodes.
+//! Model and renderer secrets never leave the machine running that tool.
+use crate::{
+    content::{self, Draft},
+    domain::*,
+    engine::Engine,
+};
+use anyhow::{ensure, Context, Result};
+use axum::{
+    extract::{DefaultBodyLimit, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use subtle::ConstantTimeEq;
+mod media;
+const CAPS: [&str; 4] = ["copy", "illustrate", "poster", "video"];
+const MAX_TRIES: u8 = 3;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    name: String,
+    key_env: String,
+    capabilities: Vec<String>,
+}
+#[derive(Clone)]
+struct Grant {
+    token: String,
+    caps: Vec<String>,
+}
+#[derive(Default, Clone)]
+struct Presence {
+    at: i64,
+    caps: Vec<String>,
+}
+#[derive(Default, Clone)]
+pub struct Fleet {
+    grants: BTreeMap<String, Grant>,
+    live: Arc<Mutex<BTreeMap<String, Presence>>>,
+    dir: PathBuf,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Pool {
+    tasks: Vec<Work>,
+    stats: BTreeMap<String, Score>,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct Score {
+    accepted: u64,
+    failed: u64,
+    streak: u8,
+    cooldown: i64,
+    disabled: bool,
+    last_success: i64,
+}
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct Work {
+    id: String,
+    goal: String,
+    job: String,
+    cap: String,
+    requires: String,
+    state: String,
+    node: String,
+    lease: String,
+    expires: i64,
+    attempts: u8,
+    updated_at: i64,
+    detail: String,
+    asset: String,
+    size: usize,
+    hash: String,
+}
+impl Work {
+    fn new(goal: &str, cap: &str, job: &str, requires: &str) -> Self {
+        Self {
+            id: id(),
+            goal: goal.into(),
+            job: job.into(),
+            cap: cap.into(),
+            requires: requires.into(),
+            state: "queued".into(),
+            node: String::new(),
+            lease: String::new(),
+            expires: 0,
+            attempts: 0,
+            updated_at: now(),
+            detail: "等待匹配在线工具".into(),
+            asset: String::new(),
+            size: 0,
+            hash: String::new(),
+        }
+    }
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+    fn transition(&mut self, state: &str, detail: &str) {
+        self.state = state.into();
+        self.detail = detail.into();
+        self.updated_at = now();
+        self.lease.clear();
+        self.expires = 0;
+    }
+}
+impl Pool {
+    pub fn pending_copy(&self, id: &str) -> bool {
+        self.tasks
+            .iter()
+            .any(|w| w.job == id && !matches!(w.state.as_str(), "done" | "fallback"))
+    }
+    fn final_asset(&self, gid: &str) -> Option<&Work> {
+        self.tasks.iter().find(|w| {
+            w.goal == gid && matches!(w.cap.as_str(), "poster" | "video") && w.state == "done"
+        })
+    }
+    pub fn media_ready(&self, gid: &str, p: &Plan) -> bool {
+        p.creative.is_empty() || self.final_asset(gid).is_some()
+    }
+    pub fn enqueue(&mut self, gid: &str, p: &Plan, jobs: &[Job]) {
+        if !p.creative.is_empty() {
+            let mut source = String::new();
+            if p.creative.starts_with("ai_") {
+                let w = Work::new(gid, "illustrate", "", "");
+                source = w.id.clone();
+                self.tasks.push(w);
+            }
+            self.tasks.push(Work::new(
+                gid,
+                p.creative.trim_start_matches("ai_"),
+                "",
+                &source,
+            ));
+        }
+        if p.node_copy {
+            for j in jobs
+                .iter()
+                .filter(|j| j.goal_id == gid && j.kind == Kind::Content)
+            {
+                self.tasks.push(Work::new(gid, "copy", &j.id, ""));
+            }
+        }
+    }
+    fn ready(&self, w: &Work) -> bool {
+        w.requires.is_empty()
+            || self
+                .tasks
+                .iter()
+                .any(|dep| dep.id == w.requires && dep.state == "done")
+    }
+}
+impl Fleet {
+    pub fn load(path: PathBuf, bridges: &mut crate::connectors::Connectors) -> Result<Self> {
+        let list: Vec<Registration> =
+            serde_json::from_str(&env::var("QCO_NODES").unwrap_or_else(|_| "[]".into()))
+                .context("QCO_NODES 格式错误")?;
+        let mut pool = Self {
+            dir: path.join("assets"),
+            ..Self::default()
+        };
+        ensure!(list.len() <= 128, "节点数量超限");
+        for r in list {
+            ensure!(
+                !matches!(r.name.as_str(), "" | "." | ".." | "本机")
+                    && r.name.chars().count() <= 40
+                    && r.name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "._-".contains(c))
+                    && !pool.grants.contains_key(&r.name),
+                "制作节点名称无效或重复"
+            );
+            ensure!(
+                !r.capabilities.is_empty()
+                    && r.capabilities.iter().all(|c| CAPS.contains(&c.as_str())),
+                "未知节点能力"
+            );
+            ensure!(
+                r.key_env.starts_with("QCO_NODE_KEY_")
+                    && r.key_env
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "节点密钥变量须以 QCO_NODE_KEY_ 开头"
+            );
+            let token = env::var(&r.key_env).context("缺少节点专属令牌")?;
+            ensure!(
+                token.len() >= 32 && token.bytes().all(|c| c.is_ascii_graphic()),
+                "节点令牌须至少 32 个随机 ASCII 字符"
+            );
+            bridges.reserve_node_secret(&token)?;
+            pool.grants.insert(
+                r.name,
+                Grant {
+                    token,
+                    caps: r.capabilities,
+                },
+            );
+        }
+        ensure!(
+            pool.grants.keys().all(|n| !bridges.sensitive(&json!(n))),
+            "名称不得含凭证"
+        );
+        Ok(pool)
+    }
+    pub fn enabled(&self) -> bool {
+        !self.grants.is_empty()
+    }
+    fn has(&self, c: &str) -> bool {
+        self.grants.values().any(|g| g.caps.iter().any(|s| s == c))
+    }
+    pub fn validate(&self, p: &Plan) -> Validation<()> {
+        if !matches!(
+            p.creative.as_str(),
+            "" | "poster" | "video" | "ai_poster" | "ai_video"
+        ) {
+            return Err("未知素材类型".into());
+        }
+        if p.node_copy && (p.use_models || !self.has("copy")) {
+            return Err("请单独选择已接入的文案节点或主机模型".into());
+        }
+        if !p.creative.is_empty() {
+            if !self.has(p.creative.trim_start_matches("ai_"))
+                || (p.creative.starts_with("ai_") && !self.has("illustrate"))
+            {
+                return Err("未配置对应的制作工具".into());
+            }
+            if !p.source_id.is_empty()
+                && (p.creative.starts_with("ai_") || self.read_input(&p.source_id).is_err())
+            {
+                return Err("商品实拍不可用，或与 AI 背景冲突".into());
+            }
+            if p.auto_publish
+                && p.platforms
+                    .iter()
+                    .any(|s| !matches!(s.as_str(), "Telegram" | "Mastodon"))
+            {
+                return Err("带素材实发仅支持已授权的 Telegram 和 Mastodon".into());
+            }
+        } else if !p.source_id.is_empty() {
+            return Err("请先选择素材类型".into());
+        }
+        if (p.node_copy || !p.creative.is_empty())
+            && (!p.safe_input() || p.request_id.trim().is_empty())
+        {
+            return Err("节点任务需要公开商品资料和唯一标识".into());
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self, l: &Ledger) -> Value {
+        let t = now();
+        let live = self.live.lock().unwrap();
+        let nodes:Vec<_>=self.grants.iter().map(|(n,g)|{
+            let p=live.get(n).cloned().unwrap_or_default();
+            let score=l.fleet.stats.get(n).cloned().unwrap_or_default();
+            let current=l.fleet.tasks.iter().find(|w|w.node==*n&&w.running());
+            json!({"name":n,"last_seen":p.at,"online":t-p.at<=18||current.is_some(),"capabilities":g.caps,"active_caps":p.caps,
+            "score":score,"working":current.map(|w|w.cap.as_str())})
+        }).collect();
+        let tasks: Vec<_> = l
+            .fleet
+            .tasks
+            .iter()
+            .map(|w| {
+                let mut v = json!(w);
+                v.as_object_mut().unwrap().remove("lease");
+                if w.state == "queued" && l.fleet.ready(w) && t - w.updated_at >= 30 {
+                    v["detail"] = json!("等待可用节点，请检查对应工具或暂停状态");
+                    v["waiting"] = json!(true);
+                }
+                v
+            })
+            .collect();
+        json!({"nodes":nodes,"tasks":tasks})
+    }
+    pub(crate) fn identity(&self, headers: &HeaderMap) -> Option<String> {
+        let token = headers
+            .get(header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")?;
+        self.grants
+            .iter()
+            .find(|(_, g)| bool::from(g.token.as_bytes().ct_eq(token.as_bytes())))
+            .map(|(n, _)| n.clone())
+    }
+
+    // Rank live and free agents, favor a new executor after failure. A task
+    // only goes to a node that both the operator and the tool have authorized.
+    fn pick(&self, l: &Ledger, name: &str) -> Option<usize> {
+        if l.paused {
+            return None;
+        }
+        let live = self.live.lock().unwrap();
+        let t = now();
+        let busy: BTreeSet<_> = l
+            .fleet
+            .tasks
+            .iter()
+            .filter(|w| w.running())
+            .map(|w| &w.node)
+            .collect();
+        if busy.contains(&name.to_owned()) {
+            return None;
+        }
+        l.fleet
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                w.state == "queued"
+                    && l.fleet.ready(w)
+                    && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
+            })
+            .find_map(|(i, w)| {
+                let best = live
+                    .iter()
+                    .filter(|(n, p)| !busy.contains(n) && t - p.at <= 8 && p.caps.contains(&w.cap))
+                    .filter_map(|(n, _)| {
+                        let score = l.fleet.stats.get(n).cloned().unwrap_or_default();
+                        if score.disabled || score.cooldown > t {
+                            return None;
+                        }
+                        let prior_fail = w.attempts > 0 && &w.node == n;
+                        let confidence =
+                            (score.accepted + 2) * 100 / (score.accepted + score.failed + 3);
+                        Some((
+                            (
+                                prior_fail,
+                                score.streak,
+                                100 - confidence,
+                                score.last_success,
+                                n,
+                            ),
+                            n,
+                        ))
+                    })
+                    .min_by_key(|x| x.0);
+                best.filter(|(_, n)| n.as_str() == name).map(|_| i)
+            })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    capabilities: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finish {
+    id: String,
+    lease: String,
+    #[serde(default)]
+    draft: Option<Draft>,
+    #[serde(default)]
+    data_base64: Option<String>,
+    #[serde(default)]
+    failed: bool,
+}
+impl Engine {
+    fn node_claim(&self, n: &str, c: Claim) -> Validation<Value> {
+        let allowed = &self.fleet.grants[n].caps;
+        if c.capabilities.iter().any(|s| !allowed.contains(s)) {
+            return Err("节点越权申请工具".into());
+        }
+        self.fleet.live.lock().unwrap().insert(
+            n.to_string(),
+            Presence {
+                at: now(),
+                caps: c.capabilities,
+            },
+        );
+        if !self.store.read(|l| self.fleet.pick(l, n).is_some()) {
+            return Ok(json!({"task":null}));
+        }
+        let mut v=self.store.change(|l|{
+            let Some(i)=self.fleet.pick(l,n) else {return Ok(json!({"task":null}))};
+            let w=&l.fleet.tasks[i];
+            let g=l.goals.iter().find(|g|g.id==w.goal).ok_or("找不到目标")?;
+            let p=&g.plan;
+            let platform=l.jobs.iter().find(|j|j.id==w.job).map(|j|j.platform.clone());
+            let source=if w.cap=="copy"||w.cap=="illustrate"{String::new()}else if w.requires.is_empty(){p.source_id.clone()}else{
+                l.fleet.tasks.iter().find(|item|item.id==w.requires).ok_or("素材依赖丢失")?.asset.clone()
+            };
+            let w=&mut l.fleet.tasks[i];
+            w.attempts+=1;
+            w.transition("running","节点执行中");
+            w.node=n.to_string();w.lease=id();w.expires=now()+180;
+            let seed=platform.as_ref().map(|channel|content::generate(channel,&p.product,&p.selling_points,&p.audience,p.price_cents));
+            Ok(json!({"task":{"id":w.id,"lease":w.lease,"capability":w.cap,"platform":platform,"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"draft":seed,"ai":p.creative.starts_with("ai_"),"source":source}}))
+        })?;
+        if let Some(t) = v.get_mut("task").and_then(Value::as_object_mut) {
+            if let Some(source) = t
+                .remove("source")
+                .and_then(|s| s.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty())
+            {
+                let data = if let Some(key) = source.strip_prefix("out-") {
+                    self.fleet.read_asset(key, "poster")?
+                } else {
+                    self.fleet.read_input(&source)?
+                };
+                t.insert("source_base64".into(), json!(media::encode(&data)));
+            }
+        }
+        Ok(v)
+    }
+    pub fn recover_fleet(&self, startup: bool) -> Validation<()> {
+        let expire = |w: &Work| w.running() && (startup || w.expires <= now());
+        if !self.store.read(|l| l.fleet.tasks.iter().any(expire)) {
+            return Ok(());
+        }
+        self.store.change(|l| {
+            let indices: Vec<_> = l
+                .fleet
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| expire(w))
+                .map(|(i, _)| i)
+                .collect();
+            for i in indices {
+                failure(l, i, "节点执行中断或超时")
+            }
+            Ok(())
+        })
+    }
+    fn node_complete(&self, n: &str, r: Finish) -> Validation<()> {
+        let index = |l: &Ledger| {
+            l.fleet.tasks.iter().position(|w| {
+                w.id == r.id
+                    && w.node == n
+                    && w.running()
+                    && w.lease == r.lease
+                    && w.expires > now()
+            })
+        };
+        let w = self
+            .store
+            .read(|l| index(l).map(|i| l.fleet.tasks[i].clone()))
+            .ok_or("任务执行权已变更")?;
+        let asset = if r.failed || w.cap == "copy" {
+            None
+        } else {
+            r.data_base64
+                .as_deref()
+                .and_then(|s| self.fleet.save_output(&w.cap, s).ok())
+        };
+        self.store.change(|l| {
+            let i = index(l).ok_or("任务执行权已变更")?;
+            if w.cap == "copy" {
+                let valid = r.draft.as_ref().is_some_and(|d| {
+                    let Some(j) = l.jobs.iter().find(|j| j.id == w.job) else {
+                        return false;
+                    };
+                    let Some(g) = l.goals.iter().find(|g| g.id == w.goal) else {
+                        return false;
+                    };
+                    !r.failed
+                        && j.status == Status::Queued
+                        && d.body.contains(g.plan.product.trim())
+                        && content::inspect(&j.platform, d).is_empty()
+                        && content::inspect_price(d, g.plan.price_cents).is_empty()
+                        && !self.bridges.sensitive(&json!(d))
+                });
+                if !valid {
+                    failure(l, i, "文案未通过验收");
+                    return Ok(());
+                }
+                let j = l.jobs.iter_mut().find(|j| j.id == w.job).unwrap();
+                j.draft = r.draft;
+                j.model = "节点 AI".into();
+                j.worker = n.into();
+                j.attempts = w.attempts.into();
+                j.transition(Status::Review, "已由文案节点起草，等待复验");
+            } else if let Some((key, size, hash)) = asset {
+                let item = &mut l.fleet.tasks[i];
+                item.asset = key;
+                item.size = size;
+                item.hash = hash;
+            } else {
+                failure(l, i, "制作失败或素材格式不符");
+                return Ok(());
+            }
+            l.fleet.tasks[i].transition("done", "已通过节点交付检查");
+            let stats = l.fleet.stats.entry(n.into()).or_default();
+            stats.accepted += 1;
+            stats.streak = 0;
+            stats.last_success = now();
+            l.log(&w.goal, format!("{n} · {} 已交付", label(&w.cap)), "ok");
+            Ok(())
+        })
+    }
+}
+
+fn label(cap: &str) -> &str {
+    match cap {
+        "illustrate" => "AI 配图",
+        "copy" => "AI 文案",
+        "poster" => "海报",
+        "video" => "短视频",
+        _ => "未知",
+    }
+}
+fn failure(l: &mut Ledger, i: usize, why: &str) {
+    let w = &mut l.fleet.tasks[i];
+    let stats = l.fleet.stats.entry(w.node.clone()).or_default();
+    stats.failed += 1;
+    stats.streak = stats.streak.saturating_add(1);
+    if stats.streak >= 2 {
+        stats.cooldown = now() + 60;
+    }
+    if w.attempts < MAX_TRIES {
+        w.transition("queued", "未通过，已重新分派")
+    } else if w.cap == "copy" {
+        w.transition("fallback", "多次失败，切回主机模板")
+    } else {
+        w.transition("blocked", "多次失败，已停止调用。检查节点后可重试")
+    }
+    let gid = w.goal.clone();
+    let note = format!("{} · {why} · {}", w.node, w.detail);
+    l.log(&gid, note, "warn");
+}
+
+fn response(result: Validation<Value>) -> Response {
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+    }
+}
+async fn claim(
+    State(e): State<Engine>,
+    axum::Extension(name): axum::Extension<String>,
+    Json(c): Json<Claim>,
+) -> Response {
+    response(e.node_claim(&name, c))
+}
+async fn finish(
+    State(e): State<Engine>,
+    axum::Extension(name): axum::Extension<String>,
+    Json(c): Json<Finish>,
+) -> Response {
+    response(e.node_complete(&name, c).map(|_| json!({"ok":true})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetEnabled {
+    enabled: bool,
+}
+async fn control(
+    State(e): State<Engine>,
+    Path(n): Path<String>,
+    Json(c): Json<SetEnabled>,
+) -> Response {
+    response(
+        e.store
+            .change(|l| {
+                if !e.fleet.grants.contains_key(&n) {
+                    return Err("未注册节点".into());
+                }
+                let score = l.fleet.stats.entry(n.clone()).or_default();
+                score.disabled = !c.enabled;
+                if c.enabled {
+                    score.cooldown = 0;
+                    score.streak = 0
+                }
+                if !c.enabled {
+                    for w in l
+                        .fleet
+                        .tasks
+                        .iter_mut()
+                        .filter(|w| w.node == n && w.running())
+                    {
+                        w.transition("queued", "节点已撤销，等待重新分配");
+                        w.attempts = w.attempts.saturating_sub(1);
+                    }
+                }
+                l.log(
+                    "",
+                    format!("节点 {n} 已{}", if c.enabled { "启用" } else { "停用" }),
+                    "info",
+                );
+                Ok(())
+            })
+            .map(|_| e.snapshot()),
+    )
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retry {}
+async fn retry(State(e): State<Engine>, Path(id): Path<String>, Json(_): Json<Retry>) -> Response {
+    response(
+        e.store
+            .change(|l| {
+                let w = l
+                    .fleet
+                    .tasks
+                    .iter_mut()
+                    .find(|w| w.id == id && w.state == "blocked")
+                    .ok_or("仅可重试受阻的素材任务")?;
+                w.attempts = 0;
+                w.transition("queued", "已重新排队");
+                Ok(())
+            })
+            .map(|_| e.snapshot()),
+    )
+}
+pub fn routes() -> Router<Engine> {
+    Router::new()
+        .route("/api/node/claim", post(claim))
+        .route("/api/node/finish", post(finish))
+        .route("/api/fleet/nodes/{name}", post(control))
+        .route("/api/fleet/retry/{id}", post(retry))
+        .route("/api/fleet/upload", post(media::upload))
+        .route("/api/fleet/assets/{id}", get(media::download))
+        .route(
+            "/fleet.js",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/fleet.js"),
+                )
+            }),
+        )
+        .route(
+            "/fleet.css",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/fleet.css"),
+                )
+            }),
+        )
+        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+}

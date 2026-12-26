@@ -1,0 +1,41 @@
+.erp-kpis,.erp-steps{display:grid;gap:13px;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:21px}
+.erp-kpi,.erp-steps>div{border:1px solid var(--line);border-radius:16px;background:linear-gradient(120deg,#1a2142,#10162d);padding:16px 20px}
+.erp-kpi{font-size:14px;color:var(--sub)}
+.erp-kpi b{display:flex;align-items:baseline;flex-wrap:wrap;gap:7px;margin-top:5px;color:var(--fg);font-size:clamp(21px,2vw,30px)}
+.erp-kpi small,.erp-steps small{font-size:13px;font-weight:500;color:var(--sub)}
+.erp-kpi.erp-good b,.erp-steps small{color:var(--mint)}
+.erp-kpi.erp-warn b,.erp-warn{color:var(--warning)}
+.erp-kpi:hover{border-color:var(--blue)}
+.erp-tabs,.erp-ops{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.erp-tabs{margin-bottom:16px;gap:6px}
+.erp-tabs button{font-size:15px;padding:8px 19px;border:1px solid transparent;border-radius:11px;color:var(--sub);text-align:center}
+.erp-tabs button[aria-pressed=true]{background:#262f62;border-color:#525b97;color:var(--fg)}
+.erp-start>p{margin:14px 0 24px}
+.erp-steps{grid-template-columns:repeat(3,minmax(0,1fr))}
+.erp-steps b{display:block;margin:9px 0 6px}
+.erp-note{font-size:13px;margin:18px 2px 0}
+.erp-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) minmax(0,auto);align-items:center;gap:14px;padding:16px 0;border-top:1px solid var(--line)}
+.erp .panelhead{margin-bottom:13px}
+.erp-row:last-child{padding-bottom:3px}
+.erp-name,.erp-info{min-width:0;overflow-wrap:anywhere}
+.erp-name small,.erp-info small{display:block;font-size:13px;color:var(--sub);margin-top:4px}
+.erp-ops{justify-content:flex-end}
+[data-erp-form]{display:grid;gap:15px}
+[data-erp-form] .hint,[data-erp-form] .block,[data-erp-form] p{margin:0}
+[data-erp-form] select{display:block;width:100%;margin-top:6px;border:1px solid #39435f;border-radius:10px;background:#090f23;padding:9px;height:46px;font-size:16px;text-overflow:ellipsis}
+.erp-order-line{display:grid;grid-template-columns:minmax(0,1fr) 95px 40px;gap:10px;align-items:end}
+.erp-order-line+.erp-order-line{margin-top:10px}
+.erp-order-line .iconbtn{height:46px}
+@media(max-width:750px){
+  .erp-kpis,.erp-steps{gap:9px;grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:15px}
+  .erp-kpi,.erp-steps>div{padding:13px;border-radius:13px}
+  .erp-steps{grid-template-columns:1fr}
+  .erp-steps b{display:inline-block;margin:0 0 3px 12px}
+  .erp-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+  .erp-tabs button{padding:7px 2px;font-size:14px}
+  .erp-row{grid-template-columns:minmax(0,1fr);gap:9px}
+  .erp-ops{justify-content:flex-start}
+  .erp-info .stamp{justify-self:start}
+  .erp-row>.btn{justify-self:start}
+  .erp-order-line{grid-template-columns:minmax(0,1fr) 67px 40px;gap:7px}
+}

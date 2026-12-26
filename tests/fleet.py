@@ -1,0 +1,230 @@
+"""Real process tests of the node and coordinator. No account or public network."""
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+import smoke
+
+
+def png():
+    def chunk(k,b):
+        return struct.pack(">I",len(b))+k+b+struct.pack(">I",zlib.crc32(k+b))
+    return (b"\x89PNG\r\n\x1a\n"+chunk(b'IHDR',struct.pack(">IIBBBBB",128,128,8,2,0,0,0))
+            +chunk(b'IDAT',zlib.compress((b'\0'+b'\x00\x34\x80'*128)*128))+chunk(b'IEND',b''))
+
+
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self,*a):
+        pass
+
+    def do_POST(self):
+        test = self.server.test
+        raw=self.rfile.read(int(self.headers['Content-Length']))
+        body=json.loads(raw)
+        expected = test.keys["bridge" if self.path == "/posts" else "tool"]
+        if self.headers.get('Authorization') != 'Bearer '+expected or any(s.encode() in raw for s in test.keys.values()):
+            test.leak=True
+            self.send_error(401)
+            return
+        if self.path=="/posts":
+            test.posts.append(body)
+            data={"published":True,"receipt_id":"test-msg-"+str(len(test.posts))}
+        elif self.path=="/image":
+            test.images+=1
+            data={"data":[{"b64_json":base64.b64encode(png()).decode()}]}
+        else:
+            item=json.loads(body["messages"][1]["content"])
+            test.prompts.append(item)
+            data={"choices":[{"message":{"content":json.dumps(item['draft'])}}]}
+        out=json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length",str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def stop(p):
+    if p.poll() is None:
+        p.terminate()
+        p.wait(timeout=8)
+
+
+class Fleet(unittest.TestCase):
+    def setUp(self):
+        self.keys={n:secrets.token_hex(32) for n in ["a","b","gpu","studio","owner","tool","bridge"]}
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder=Path(self.tmp.name)
+        self.posts=[]
+        self.prompts=[]
+        self.images=0
+        self.leak=False
+        server=ThreadingHTTPServer(("127.0.0.1",0),Mock)
+        server.test=self
+        self.tools='http://127.0.0.1:'+str(server.server_port)
+        threading.Thread(target=server.serve_forever,args=(.1,),daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(lambda:self.assertFalse(self.leak))
+        self.env={k:v for k,v in os.environ.items() if not k.startswith("QCO_")}
+        self.regs={"a":["copy"],"b":["copy"],"studio":["poster","video"],"gpu":["illustrate"]}
+        self.start()
+
+    def start(self):
+        regs=[{"name":n,"key_env":"QCO_NODE_KEY_"+n.upper(),"capabilities":caps} for n,caps in self.regs.items()]
+        keys={r["key_env"]:self.keys[r["name"]] for r in regs}
+        env=dict(self.env,**keys,QCO_BIND="127.0.0.1:0",QCO_TOKEN=self.keys["owner"],
+                 QCO_DATA_DIR=self.tmp.name,QCO_NODES=json.dumps(regs),
+                 QCO_PUBLISH_TOKEN=self.keys["bridge"],QCO_PUBLISH_ACCOUNT="opctest",
+                 QCO_PUBLISH_ALLOWLIST="Telegram",QCO_PUBLISH_URL=self.tools+"/posts")
+        self.srv=subprocess.Popen([smoke.BINARY],env=env,stdout=subprocess.PIPE)
+        self.addCleanup(self.srv.stdout.close)
+        self.addCleanup(stop,self.srv)
+        self.server=self.srv.stdout.readline().split()[-1].decode()
+        self.port=int(self.server.split(':')[-1])
+        self.target=self.call('/state')['publish_target']
+
+    def call(self,path,body=None,user="owner",status=200):
+        conn=http.client.HTTPConnection("127.0.0.1",self.port,timeout=10)
+        try:
+            conn.request("GET" if body is None else "POST","/api"+path,
+                         json.dumps(body) if body is not None else None,
+                         {"Authorization":"Bearer "+self.keys[user],"Content-Type":"application/json"})
+            resp=conn.getresponse()
+            raw=resp.read()
+            self.assertEqual(resp.status,status,(path,raw[:120]))
+            for k in self.keys.values():
+                self.assertNotIn(k.encode(),raw)
+            if path.startswith("/fleet/assets/") and status==200:
+                return raw
+            if path=="/state":
+                self.assertNotIn(b'"lease"',raw)
+            return json.loads(raw)
+        finally:
+            conn.close()
+
+    def claim(self,user):
+        return self.call('/node/claim',{"capabilities":self.regs[user]},user)["task"]
+
+    def worker(self,name):
+        env=dict(self.env,QCO_SERVER=self.server,QCO_NODE_TOKEN=self.keys[name],QCO_CAPS=','.join(self.regs[name]))
+        if name in ('a','b'):
+            env.update(QCO_TEXT_URL=self.tools+'/text',QCO_TEXT_MODEL='demo',QCO_TEXT_KEY=self.keys['tool'])
+        if name=="gpu":
+            env.update(QCO_IMAGE_URL=self.tools+'/image',QCO_IMAGE_MODEL='demo',QCO_IMAGE_KEY=self.keys['tool'])
+        p=subprocess.Popen([sys.executable,smoke.ROOT/"node/qcopc_node.py"],env=env,stdout=subprocess.DEVNULL)
+        self.addCleanup(stop,p)
+        return p
+
+    def wait(self,pred,seconds=16):
+        deadline=time.monotonic()+seconds
+        while time.monotonic()<deadline:
+            state=self.call('/state')
+            if pred(state):
+                return state
+            time.sleep(.15)
+        self.fail([(x['cap'],x['state'],x['node'],x['detail']) for x in state["fleet"]["tasks"]])
+
+    def test_lease_reassignment_restart_and_identity(self):
+        self.call('/state',user="a",status=401)
+        self.call('/node/claim',{"capabilities":["copy"]},"owner",401)
+        self.call('/node/claim',{"capabilities":["video"]},"a",400)
+        self.call('/goals',smoke.plan(node_copy=True,platforms=["微博"]))
+        a=self.claim("a")
+        self.assertNotIn("cost_cents",a)
+        self.assertIsNone(self.claim("b"))
+        old={"id":a["id"],"lease":a["lease"],"draft":a["draft"]}
+        self.call("/node/finish",old,"b",400)
+        stop(self.srv)
+        self.start()
+        b=self.claim("b")
+        self.assertEqual(a["id"],b["id"])
+        self.assertNotEqual(a["lease"],b["lease"])
+        self.call("/node/finish",old,"a",400)
+        self.call("/node/finish",{**old,"lease":b["lease"]},"b")
+        self.call("/node/finish",{**old,"lease":b["lease"]},"b",400)
+        final=self.wait(lambda s:s["jobs"][-1]["status"]=="ready")
+        self.assertEqual(final["jobs"][-1]["worker"],"b")
+
+    def test_suspension_review_and_fallback(self):
+        self.call('/pause',{"paused":True})
+        self.call('/goals',smoke.plan(node_copy=True,platforms=["微博"]))
+        self.assertIsNone(self.claim("a"))
+        self.call('/pause',{"paused":False})
+        task=self.claim("a")
+        self.call("/fleet/nodes/a",{"enabled":False})
+        self.call("/node/finish",{"id":task["id"],"lease":task["lease"],"draft":task["draft"]},"a",400)
+        self.assertIsNone(self.claim("a"))
+        for attempt,name in enumerate(("b","b","a")):
+            if attempt==2:
+                self.call("/fleet/nodes/a",{"enabled":True})
+            task=self.claim(name)
+            bad={**task["draft"],"body":task["product"]+" ¥1"}
+            self.call("/node/finish",{"id":task["id"],"lease":task["lease"],"draft":bad},name)
+        state=self.wait(lambda s:s["jobs"][-1]["status"]=="ready")
+        self.assertEqual(state["fleet"]["tasks"][0]["state"],"fallback")
+        self.assertIn("本地模板",state["jobs"][-1]["model"])
+        self.assertGreater(next(n for n in state["fleet"]["nodes"] if n["name"]=="b")["score"]["cooldown"],time.time())
+
+    def test_two_nodes_and_publishing_gate(self):
+        request=smoke.plan(platforms=["Telegram"],creative="poster",node_copy=True,auto_publish=True,publish_target=self.target)
+        self.call('/goals',request)
+        self.call('/goals',request)
+        self.worker('a')
+        self.wait(lambda s:s["jobs"][-1]["status"]=="scheduled")
+        self.assertFalse(self.posts)
+        task=self.claim('studio')
+        self.call('/node/finish',dict(id=task["id"],lease=task["lease"],data_base64="bm90LXBuZw=="),'studio')
+        self.assertFalse(self.posts)
+        task=self.claim('studio')
+        self.call('/node/finish',dict(id=task["id"],lease=task["lease"],data_base64=base64.b64encode(png()).decode()),'studio')
+        state=self.wait(lambda s:s['jobs'][-1]['status']=='published')
+        self.assertEqual(len(self.posts),1)
+        self.assertEqual(len(self.prompts),1)
+        self.assertEqual(base64.b64decode(self.posts[0]['media']['data_base64']),png())
+        self.assertNotIn('cost_cents',self.prompts[0])
+        self.assertEqual(len(state['fleet']['tasks']),2)
+        self.call('/fleet/assets/'+task['id'],user="studio",status=401)
+
+    @unittest.skipUnless(os.environ.get("QCO_TEST_MEDIA"),"requires Chromium, Playwright and FFmpeg")
+    def test_production_nodes(self):
+        self.worker("studio")
+        self.worker("gpu")
+        self.worker("b")
+        self.call('/goals',smoke.plan(platforms=['Telegram'],creative="ai_video",node_copy=True,
+                                      auto_publish=True,publish_target=self.target))
+        self.call('/goals',smoke.plan(platforms=['小红书'],creative="poster",node_copy=True,product="青屿 · 随行音箱",
+                  selling_points="轻便机身，双声道立体声",price_cents=39900))
+        s=self.wait(lambda s:all(t["state"]=="done" for t in s["fleet"]["tasks"]) and self.posts,90)
+        self.assertEqual(self.images,1)
+        self.assertEqual(len(self.prompts),2)
+        self.assertEqual(len(self.posts),1)
+        self.assertEqual(self.posts[0]['media']['mime_type'],'video/mp4')
+        for t in s['fleet']['tasks']:
+            if t["cap"] not in ("video","poster"):continue
+            data=self.call("/fleet/assets/"+t["id"])
+            self.assertEqual(t['size'],len(data))
+            path=Path(os.getenv("QCO_TEST_IMAGES",self.tmp.name))
+            path.mkdir(parents=True,exist_ok=True)
+            out=path/("demo.mp4" if t['cap']=="video" else "poster.png")
+            out.write_bytes(data)
+            if t["cap"]=="video":
+                self.assertEqual(base64.b64decode(self.posts[0]["media"]["data_base64"]),data)
+                stream=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",out]))['streams'][0]
+                self.assertEqual((stream["width"],stream["height"],stream["nb_frames"]),(720,1280,"144"))
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

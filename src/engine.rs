@@ -18,6 +18,7 @@ use std::{
 pub struct Engine {
     pub store: Arc<Store>,
     pub bridges: Connectors,
+    pub fleet: crate::fleet::Fleet,
     pub allowed: Vec<String>,
     pub target: String,
     pub model_profile: String,
@@ -70,6 +71,7 @@ impl Engine {
             store: Arc::new(store),
             model_profile: bridges.model_profile(),
             bridges,
+            fleet: Default::default(),
             allowed,
             target,
             workers: Default::default(),
@@ -94,7 +96,7 @@ impl Engine {
                 let map=j.as_object_mut().unwrap();map.remove("lease");map.remove("expires");
             }
             json!({"paused":l.paused,"platforms":content::PLATFORMS,"models":self.bridges.labels(),
-                "publishable":self.allowed,"publish_target":self.target,"workers":workers,"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
+                "publishable":self.allowed,"publish_target":self.target,"workers":workers,"fleet":self.fleet.snapshot(l),"erp":crate::erp::snapshot(l),"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
         })
     }
     pub fn claim(&self, name: &str) -> Validation<Value> {
@@ -128,9 +130,12 @@ impl Engine {
                     && j.kind == Kind::Content
                     && j.attempts == 0
                     && active(l, j)
-                    && l.goals
-                        .iter()
-                        .any(|g| g.id == j.goal_id && !g.plan.use_models && g.plan.safe_input())
+                    && l.goals.iter().any(|g| {
+                        g.id == j.goal_id
+                            && !g.plan.use_models
+                            && !g.plan.node_copy
+                            && g.plan.safe_input()
+                    })
             })
         };
         if !self.store.read(|l| next(l).is_some()) {
@@ -265,6 +270,9 @@ impl Engine {
                     Status::Review => 0,
                     Status::Scheduled
                         if j.due_at <= t
+                            && l.goals.iter().any(|g| {
+                                g.id == j.goal_id && l.fleet.media_ready(&g.id, &g.plan)
+                            })
                             && l.jobs.iter().any(|item| {
                                 item.goal_id == j.goal_id
                                     && item.kind == Kind::Inventory
@@ -274,6 +282,7 @@ impl Engine {
                         1
                     }
                     Status::Queued if j.kind != Kind::Content => 2,
+                    Status::Queued if l.fleet.pending_copy(&j.id) => return None,
                     Status::Queued => {
                         if wait_for_peer
                             && j.attempts == 0
@@ -412,7 +421,20 @@ impl Engine {
             });
         }
         if job.status == Status::Publishing {
-            let payload = json!({"job_id":job.id,"platform":job.platform,"product":p.product,"draft":job.draft});
+            let mut payload = json!({"job_id":job.id,"platform":job.platform,"product":p.product,"draft":job.draft});
+            if !p.creative.is_empty() {
+                match self.publish_media(&job.goal_id) {
+                    Ok(v) => payload["media"] = v,
+                    Err(message) => {
+                        return self.store.change(|l| {
+                            let j = owned(l, &job)?;
+                            j.transition(Status::Blocked, message.clone());
+                            l.log(&job.goal_id, message, "warn");
+                            Ok(())
+                        })
+                    }
+                }
+            }
             let result = self.bridges.publish(&job.id, payload).await;
             return self.store.change(|l| {
                 let duplicate = result
@@ -482,7 +504,7 @@ impl Engine {
                     eprintln!("agent stopped: {e}")
                 }
             }
-            if let Err(e) = self.recover(false) {
+            if let Err(e) = self.recover_fleet(false).and_then(|_| self.recover(false)) {
                 eprintln!("recovery: {e}");
                 continue;
             }

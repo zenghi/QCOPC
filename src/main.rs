@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
     let tokens = Tokens {
         owner: secret("QCO_TOKEN")?,
         worker: secret("QCO_WORKER_TOKEN")?,
+        erp: secret("QCO_ERP_IMPORT_TOKEN")?,
     };
     let allowed: Vec<String> = env::var("QCO_PUBLISH_ALLOWLIST")
         .unwrap_or_default()
@@ -50,7 +51,11 @@ async fn main() -> Result<()> {
         .map(str::to_owned)
         .collect();
     validate_access(addr, tokens.owner.is_some(), &allowed)?;
-    let bridges = Connectors::from_env()?;
+    ensure!(
+        tokens.erp.is_none() || tokens.owner.is_some(),
+        "外部订单导入须同时设置 QCO_TOKEN"
+    );
+    let mut bridges = Connectors::from_env()?;
     ensure!(
         allowed.iter().all(|v| PLATFORMS.contains(&v.as_str())),
         "发布白名单存在未知平台"
@@ -62,6 +67,11 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data"));
     std::fs::create_dir_all(&path)?;
+    let fleet = qcopc::fleet::Fleet::load(path.clone(), &mut bridges)?;
+    ensure!(
+        !fleet.enabled() || tokens.owner.is_some(),
+        "使用制作节点必须设置 QCO_TOKEN"
+    );
     let target = if allowed.is_empty() {
         String::new()
     } else {
@@ -76,12 +86,14 @@ async fn main() -> Result<()> {
         );
         bridges.publish_target(&account)?
     };
-    let app = Engine::new(
+    let mut app = Engine::new(
         Store::open(&path.join("qcopc.sqlite"))?,
         bridges,
         allowed,
         target,
     );
+    app.fleet = fleet;
+    app.recover_fleet(true).map_err(anyhow::Error::msg)?;
     app.recover_assignments(true).map_err(anyhow::Error::msg)?;
     app.recover(true).map_err(anyhow::Error::msg)?;
     let socket = tokio::net::TcpListener::bind(addr)

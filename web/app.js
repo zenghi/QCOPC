@@ -17,6 +17,7 @@ const clock = (seconds, date = true) => {
 };
 const uid = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
 const glyph = {
+  erp:'M2 20V9l10-6 10 6v11H2ZM7 20V10h10v10M7 14h10M7 17h10',
   home:'M15.2 12A3.2 3.2 0 1 1 8.8 12a3.2 3.2 0 1 1 6.4 0ZM21.5 14Q22 18 17 18Q10 18 4 12Q-1 6 5 5Q12 4 19 10M10 3Q15 0 15 7Q15 14 10 20Q5 25 5 18M21 6a2 2 0 1 1-4 0a2 2 0 1 1 4 0Z',
   desk:'M6 5H4v16h16V5h-2M8 3h8v4H8ZM8 12h8M8 16h5',
   agent:'m2 7 10-5 10 5-10 5-10-5Zm0 5 10 5 10-5M2 17l10 5 10-5',
@@ -42,7 +43,7 @@ const glyph = {
 };
 const icon = (name, size=20) => `<svg width="${size}" height="${size}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${name==='more'?3.4:1.75}" stroke-linecap="round" stroke-linejoin="round"><path d="${glyph[name]}"/></svg>`;
 const logo = '<span class="logo"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><path fill="#c5d1ff" d="M5 9h7l8 9-8 9H5l8-9z"/><path d="M15 9h7l8 9-8 9h-7l8-9z" fill="white"/></svg></span><b>QCOPC</b>';
-const pages = {home:'自动经营',agent:'Agent 调度',desk:'通用委派',rules:'经营规则',media:'宣发与获客',sales:'销售与履约',history:'经营复盘',devices:'设备与云'};
+const pages = {home:'自动经营',agent:'Agent 调度',desk:'通用委派',rules:'经营规则',media:'宣发与获客',sales:'销售与履约',erp:'工厂与仓储',history:'经营复盘',devices:'设备与云'};
 const statuses = {
   queued:['等待派工','quiet'], running:['执行中','blue'], review:['质检中','blue'], scheduled:['已排期','blue'],
   publishing:['发布中','blue'], ready:['已验收','mint'], done:['已完成','mint'], published:['已发布','mint'],
@@ -173,12 +174,12 @@ function render(){
   const goal=getGoal(), jobs=getJobs(), events=snapshot.events.filter(e=>e.goal_id===selected||!e.goal_id);
   const counts={done:jobs.filter(finished).length, pending:jobs.filter(alertJob).length, active:jobs.filter(j=>!finished(j)&&!alertJob(j)).length};
   const overview=page==='home'&&snapshot.goals.length>1;
-  const standalone=page==='desk'||page==='devices';
+  const standalone=page==='erp'||page==='desk'||page==='devices';
   const hasWork=page==='desk'||(page==='home'&&snapshot.assignments.length);
   const paused=snapshot.paused||(!standalone&&!hasWork&&(overview?snapshot.goals.every(g=>g.paused):goal?.paused));
   const active=(hasWork&&snapshot.assignments.some(a=>workActive(a)&&!a.paused))||(!standalone&&(overview?snapshot.jobs.some(j=>!alertJob(j)&&!finished(j)):counts.active));
   const banner=offline?'已断开':snapshot.paused?'已全局暂停':paused?'目标已暂停':!goal&&!snapshot.assignments.length?'已就绪':active?'托管运行中':'托管已开启';
-  const content=goal||standalone ? ({home,agent,desk,rules,media,sales,history:recap,devices})[page](goal,jobs,events,counts) : home(null,[],[],counts);
+  const content=goal||standalone ? ({home,agent,desk,rules,media,sales,history:recap,devices,erp:erpPage})[page](goal,jobs,events,counts) : home(null,[],[],counts);
   const selector=goal&&!overview&&!standalone?`<div class="scope">${icon('target',18)}
     <select aria-label="切换目标" id="goal-picker">${snapshot.goals.map(g=>`<option value="${esc(g.id)}" ${g.id===selected?'selected':''}>${esc(g.title)}${snapshot.goals.length>1?' · '+clock(g.created_at):''}${g.paused?' · 暂停':''}</option>`).join('')}</select>${icon('down',16)}</div>`:'';
   document.title=pages[page]+' · QCOPC';
@@ -191,12 +192,12 @@ function render(){
   </aside><main><div class="view">
     <header><div class="heading"><h1>${pages[page]}</h1><span class="mode ${paused||offline?'paused':''}"><i></i>${banner}</span></div>
     <div class="controls">
-    ${page==='desk'?btn('delegate','新建委派','btn primary','plus'):btn('new','新建目标','btn primary','plus')}
+    ${page==='erp'?'<button class="btn primary" data-erp="order">新建订单</button>':page==='desk'?btn('delegate','新建委派','btn primary','plus'):btn('new','新建目标','btn primary','plus')}
     ${btn('pause',snapshot.paused?'恢复全部':'暂停全部','btn',snapshot.paused?'play':'pause','',snapshot.paused?'aria-label="恢复全部"':'aria-label="暂停全部"')}
     </div></header>
     ${offline?'<div class="warning">服务断线，以下为最后一次同步的记录。正在重连…</div>':''}
     ${selector}
-    ${content}</div></main><nav class="bottomnav">${['home','agent','media','sales'].map(k=>navLink(k,true)).join('')}${btn('more','<span>更多</span>','navitem'+(['history','devices','rules','desk'].includes(page)?' active':''),'more')}</nav>`;
+    ${content}</div></main><nav class="bottomnav">${['home','agent','media','sales'].map(k=>navLink(k,true)).join('')}${btn('more','<span>更多</span>','navitem'+(['history','devices','rules','desk','erp'].includes(page)?' active':''),'more')}</nav>`;
 }
 function empty(text='暂无记录'){return '<div class="empty">'+esc(text)+'</div>'}
 function section(title,symbol,body,action='',cls=''){
@@ -215,6 +216,13 @@ function goalRows(limit){
     if(finished(job))count.done++;
     if(alertJob(job))count.pending++;
   }
+  for(const t of snapshot.fleet.tasks){
+    const count=tally.get(t.goal);
+    if(!count)continue;
+    count.total++;
+    if(fleetClosed(t))count.done++;
+    if(fleetException(t))count.pending++;
+  }
   const goals=snapshot.goals.slice().sort((a,b)=>tally.get(b.id).pending-tally.get(a.id).pending);
   return '<div class="goalrows">'+goals.slice(0,limit).map(g=>{
     const {done,pending,total}=tally.get(g.id);
@@ -230,11 +238,12 @@ function home(g,jobs,events){
   const alerts=snapshot.jobs.filter(alertJob);
   const active=snapshot.jobs.filter(j=>!finished(j)&&!alertJob(j));
   const work=workCounts();
-  const priority=work.pending+alerts.length;
-  const hasWork=snapshot.assignments.length>0, busy=active.some(j=>!paused.has(j.goal_id))||work.active>0;
+  const production=snapshot.fleet.tasks, making=production.filter(t=>!fleetClosed(t)&&!fleetException(t));
+  const priority=work.pending+alerts.length+production.filter(fleetException).length;
+  const hasWork=snapshot.assignments.length>0, busy=making.some(t=>!paused.has(t.goal))||active.some(j=>!paused.has(j.goal_id))||work.active>0;
   const waiting=snapshot.paused||work.paused||active.some(j=>paused.has(j.goal_id));
   const headline=offline?'正在恢复连接':!g&&!hasWork?'把目标交给 AI 团队':snapshot.paused?'全部任务已暂停':priority?priority+' 项需要你处理':busy?'任务正在自主推进':waiting?'任务等待恢复':!hasWork&&paused.size===all.length?'目标已暂停':'目前无需你处理';
-  const stats=g||hasWork?`<div class="metrics">${metric('已完成',snapshot.jobs.filter(finished).length+work.done)}${metric(waiting?'待推进':'推进中',active.length+work.active+work.paused)}${metric('待处理',priority)}</div>`:
+  const stats=g||hasWork?`<div class="metrics">${metric('已完成',snapshot.jobs.filter(finished).length+work.done+production.filter(fleetClosed).length)}${metric(waiting?'待推进':'推进中',active.length+work.active+work.paused+making.length)}${metric('待处理',priority)}</div>`:
     `<p class="lead">一次交代商品、利润底线和渠道。工作台自动核对库存、测算报价、生成内容并质检。</p>
       <div class="heroactions">${btn('new','设定经营目标','btn primary','plus')}${btn('demo','体验示例','btn','play')}</div>
       <div class="safety">${icon('shield',15)}示例使用模板，不会对外发布或扣费</div>`;
@@ -276,7 +285,7 @@ function agent(g,jobs,events,counts){
   </div>`;
   const filters=[['all','全部',jobs.length],['active','推进中',counts.active],['alert','待处理',counts.pending],['done','完成',counts.done]];
   const shown=jobs.filter(j=>jobFilter==='active'?!alertJob(j)&&!finished(j):jobFilter==='alert'?alertJob(j):jobFilter==='done'?finished(j):true);
-  return section(esc(g.title),'agent',flow,goalPause(g),'gridpanel')+
+  return section(esc(g.title),'agent',flow,goalPause(g),'gridpanel')+productionPanel(g)+
     section('任务明细','file',jobRows(shown),`<div class="filters">${filters.map(([id,name,count])=>btn('filter',name+' '+count,'mini '+(jobFilter===id?'chosen':''),'',id)).join('')}</div>`);
 }
 function goalPause(g){
@@ -296,7 +305,7 @@ function rules(g){
     <p>报价只参与测算。登记订单、发货和回款不会操作银行、快递或客户账号。</p></div>`);
 }
 const mediaColors=['#fb4861','#343948','#27a2d7','#ed6d38','#2b3244','#c87a20','#f54737','#ef8021','#169267','#f8602a','#e87526','#d23939','#ec404b','#b9489e','#394056','#cc651e'];
-const mediaSymbols=['红','抖','B','微','X','a','拼','视','公','快','淘','京','▶','IG','T','批'];
+const mediaSymbols=['红','抖','B','微','X','a','拼','视','公','快','淘','京','▶','IG','T','批','TG','M'];
 function media(g,jobs){
   const list=jobs.filter(j=>j.kind==='content').sort((a,b)=>a.due_at-b.due_at);
   const exportable=list.filter(j=>j.draft);
@@ -311,7 +320,7 @@ function media(g,jobs){
   }).join('');
   const mode=g.auto_publish?'自动发布已授权，以下时间为计划发出时间。':'仅生成内容包，以下为建议排期。尚未授权对外发布。';
   return `<div class="toolbar"><div><h2>${esc(g.product)} · ${list.length} 个渠道</h2><p>${mode}</p></div>${btn('export','导出文案','btn','download','',exportable.length?'':'disabled')}</div>
-    <div class="mediaGrid">${cards}</div>`;
+    ${productionPanel(g)}<div class="mediaGrid">${cards}</div>`;
 }
 function quotePrice(g){return Math.max(g.offer_cents||g.price_cents,Math.ceil(g.cost_cents*100/(100-g.margin_pct)))}
 function sales(g,jobs){
@@ -440,7 +449,7 @@ function devices(){
     <div class="featureicon">${icon(w.local?'computer':'devices',24)}</div>
     <div><b>${esc(w.name)}</b><p>${w.local?'自动调度、规则验收和本地计算':esc(w.capabilities.map(c=>c==='content'?'宣发文案':c).join('、'))+' · 最近在线 '+clock(w.last_seen)}</p></div>
     ${stamp(w.online?'在线':'离线',w.online?'mint':'quiet')}</div>`).join('');
-  return section('执行设备','devices',list)+section('接入能力','agent',dataRows([
+  return fleetPanel()+section('执行设备','devices',list)+section('接入能力','agent',dataRows([
     ['外部模型',snapshot.models.join('、')||'未配置，使用本地模板'],
     ['实发白名单',snapshot.publishable.join('、')||'尚未启用'],
     ['访问模式',token?'令牌登录':'本机直连']
@@ -490,28 +499,41 @@ function createForm(g={}){
       ${field('start','首条排期（默认现在）','','type="datetime-local" max="2099-12-31T23:59"')}
       ${amount('interval','渠道间隔（分钟）',g.interval_min??60,10080,'1')}
     </div>
-    ${modelOption}${publishOption}
+    ${modelOption}${fleetChoices()}${publishOption}
     <p class="hint">${snapshot.paused?'当前全局暂停，创建后等待恢复。':''}默认只生成文案和素材建议，不向外发布。公开商品资料可分配给已接入的执行设备。排期按此设备时区填写。</p>
     <button class="btn primary block" type="submit">${icon('play',17)}创建并派工</button>
     </form>`,true);
 }
-function submitGoal(form){
+async function submitGoal(form){
   const data=new FormData(form);
   const config={
     title:data.get('title').trim(),product:data.get('product').trim(),audience:data.get('audience').trim(),selling_points:data.get('selling_points').trim(),
     price_cents:cents(data.get('price')),cost_cents:cents(data.get('cost')),stock:+data.get('stock'),reserved:+data.get('reserved'),
     qty:+data.get('qty'),offer_cents:cents(data.get('offer')),margin_pct:+data.get('margin'),budget_cents:cents(data.get('budget')),
     platforms:data.getAll('platforms'),start_at:data.get('start')?Math.floor(new Date(data.get('start')).getTime()/1000):0,
-    interval_min:+data.get('interval'),auto_publish:data.has('auto_publish'),use_models:data.has('use_models'),request_id:form.dataset.request
+    node_copy:data.has('node_copy'),creative:data.get('creative')||'',interval_min:+data.get('interval'),auto_publish:data.has('auto_publish'),use_models:data.has('use_models'),request_id:form.dataset.request
   };
   if(!config.platforms.length)return warn('请选择至少一个宣发渠道。');
   if(config.reserved>config.stock)return warn('预留量不能大于库存。');
   if(config.auto_publish){
+    if(config.creative&&config.platforms.some(p=>!['Telegram','Mastodon'].includes(p)))return warn('带素材的实发目标仅支持 Telegram 和 Mastodon。');
     config.publish_target=data.get('auto_publish');
     if(config.publish_target!==snapshot.publish_target)return warn('账号配置已变更，请重新打开表单。');
     if(config.platforms.some(p=>!snapshot.publishable.includes(p)))return warn('请仅勾选白名单内渠道，或关闭自动发布。');
     const when=config.start_at?clock(config.start_at):'现在';
-    if(!confirm(`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n首条排期为${when}，间隔 ${config.interval_min} 分钟。通过质检后将自动发出，已提交的操作无法撤回。`))return;
+    if(!confirm(`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n首条排期为${when}，间隔 ${config.interval_min} 分钟。${config.creative?"素材制作结束后不再单独审图。":""}通过质检后将自动发出，已提交的操作无法撤回。`))return;
+  }
+  const source=data.get('source');
+  if(source?.size&&['poster','video'].includes(config.creative)){
+    const button=form.querySelector('[type=submit]');
+    if(button.disabled)return;
+    button.disabled=true;
+    try{
+      if(!form.elements.source.dataset.key)form.elements.source.dataset.key=await uploadProduct(source);
+      if(!form.isConnected||!sheet.open)return;
+      config.source_id=form.elements.source.dataset.key;
+    }catch(error){warn(error.message);return}
+    finally{button.disabled=false}
   }
   act('goals',config,'目标已创建，任务已入队',true);
 }
@@ -667,7 +689,7 @@ document.addEventListener('click',event=>{
       const work=snapshot.assignments.filter(a=>a.stage==='blocked');
       const activities=jobs.length?jobRows(jobs):'';
       const assignments=work.length?'<h3 class="work-heading">通用委派</h3>'+workRows(work):'';
-      openSheet('全部待处理任务',activities+assignments,true);break;
+      openSheet('全部待处理任务',activities+assignments+productionRows(snapshot.fleet.tasks.filter(fleetException)),true);break;
     }
     case 'job':jobSheet(id);break;
     case 'stock':editStock(id);break;

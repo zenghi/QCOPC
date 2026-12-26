@@ -58,6 +58,12 @@ pub struct Plan {
     #[serde(default)]
     pub use_models: bool,
     #[serde(default)]
+    pub node_copy: bool,
+    #[serde(default)]
+    pub creative: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
     pub request_id: String,
 }
 
@@ -307,6 +313,10 @@ pub struct Event {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Ledger {
     #[serde(default)]
+    pub fleet: crate::fleet::Pool,
+    #[serde(default)]
+    pub erp: crate::erp::Erp,
+    #[serde(default)]
     pub assignments: Vec<crate::assignments::Assignment>,
     pub paused: bool,
     pub goals: Vec<Goal>,
@@ -395,6 +405,7 @@ impl Ledger {
             ),
             "info",
         );
+        self.fleet.enqueue(&goal.id, &goal.plan, &self.jobs);
         self.goals.insert(0, goal);
         Ok(())
     }

@@ -21,6 +21,7 @@ use subtle::ConstantTimeEq;
 pub struct Tokens {
     pub owner: Option<String>,
     pub worker: Option<String>,
+    pub erp: Option<String>,
 }
 
 fn matches_token(headers: &HeaderMap, expected: &str) -> bool {
@@ -34,7 +35,11 @@ fn error(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({"error":msg}))).into_response()
 }
 
-async fn protect(State(tokens): State<Tokens>, request: Request, next: Next) -> Response {
+async fn protect(
+    State((tokens, fleet)): State<(Tokens, crate::fleet::Fleet)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let headers = request.headers();
     let host = headers
         .get(header::HOST)
@@ -58,8 +63,18 @@ async fn protect(State(tokens): State<Tokens>, request: Request, next: Next) -> 
         }
     }
     let path = request.uri().path();
-    if path.starts_with("/api/") {
-        let ok = if path.starts_with("/api/worker/") {
+    if path.starts_with("/api/node/") {
+        let Some(name) = fleet.identity(headers) else {
+            return error(StatusCode::UNAUTHORIZED, "节点身份验证失败");
+        };
+        request.extensions_mut().insert(name);
+    } else if path.starts_with("/api/") {
+        let ok = if path == "/api/erp/import" {
+            tokens
+                .erp
+                .as_ref()
+                .is_some_and(|t| matches_token(headers, t))
+        } else if path.starts_with("/api/worker/") {
             tokens
                 .worker
                 .as_ref()
@@ -78,12 +93,31 @@ async fn protect(State(tokens): State<Tokens>, request: Request, next: Next) -> 
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+    h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     response
 }
 pub fn routes(state: Engine, tokens: Tokens) -> Router {
     Router::new()
+        .merge(crate::erp::routes())
+        .route(
+            "/erp.js",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/erp.js"),
+                )
+            }),
+        )
+        .route(
+            "/erp.css",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/erp.css"),
+                )
+            }),
+        )
         .route(
             "/",
             get(async || axum::response::Html(include_str!("../web/index.html"))),
@@ -132,7 +166,11 @@ pub fn routes(state: Engine, tokens: Tokens) -> Router {
         .route("/api/worker/claim", post(claim))
         .route("/api/worker/complete", post(complete))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn_with_state(tokens, protect))
+        .merge(crate::fleet::routes())
+        .layer(middleware::from_fn_with_state(
+            (tokens, state.fleet.clone()),
+            protect,
+        ))
         .with_state(state)
 }
 #[derive(Deserialize)]
@@ -173,6 +211,7 @@ async fn create(State(e): State<Engine>, p: Input<Plan>) -> Response {
             if e.bridges.sensitive(&json!(plan)) {
                 return Err("请先移除资料中的访问凭证".into());
             }
+            e.fleet.validate(&plan)?;
             l.create(plan, &e.model_profile, &e.allowed, &e.target)
         }),
     )
