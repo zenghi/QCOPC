@@ -71,3 +71,5 @@ python3 tests/assignments.py
 ### 构建运行包
 
 在仓库根目录执行 `cargo build --release --locked --bins`，再执行 `python3 scripts/package.py`。产物和 SHA-256 校验文件位于 `target/packages/`。打包清单仅包括三个可执行程序、公开说明文档、截图和适用的启动脚本，不打包运行数据。在 Windows 上可以将命令中的 `python3` 换为 `py`。
+
+[GitHub Actions](https://github.com/zenghi/QCOPC/actions/workflows/ci.yml) 会在推送到主分支后为 Windows、macOS 和 Linux 分别构建运行包。每个系统在自己的临时目录解压，运行登录、16 个渠道、订单和重启测试，通过后上传到对应工作流的 Artifacts。下载后需先解开 GitHub 的外层 ZIP。构建产物保留 14 天。自行构建后可用 Python 3.12 或更高版本运行 `python3 tests/package.py` 验证本机运行包。
