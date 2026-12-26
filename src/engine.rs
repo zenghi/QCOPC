@@ -96,7 +96,7 @@ impl Engine {
                 let map=j.as_object_mut().unwrap();map.remove("lease");map.remove("expires");
             }
             json!({"paused":l.paused,"platforms":content::PLATFORMS,"models":self.bridges.labels(),
-                "publishable":self.allowed,"publish_target":self.target,"workers":workers,"fleet":self.fleet.snapshot(l),"erp":crate::erp::snapshot(l),"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
+                "publishable":self.allowed,"publish_target":self.target,"publish_scopes":self.bridges.scopes,"workers":workers,"inbox":crate::inbox::enabled(),"fleet":self.fleet.snapshot(l),"erp":crate::erp::snapshot(l),"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
         })
     }
     pub fn claim(&self, name: &str) -> Validation<Value> {

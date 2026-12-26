@@ -36,6 +36,9 @@ CLIENT_ENV = dict(QCO_PUBLISH_TOKEN=POST, QCO_SOCIAL_INBOX_TOKEN=OWNER,
                   QCO_WECHAT_APP_ID='wx1234', QCO_WECHAT_SECRET=WX, QCO_WECHAT_THUMB_ID='cover-1')
 
 
+SCOPES={"Telegram":"tg:321:-10011:-10022","Mastodon":"md:https://test.invalid:601"}
+
+
 def job(platform='Telegram', data=None, mime='image/png'):
     item = dict(job_id=str(uuid.uuid4()), platform=platform, product='耳机',
                 draft=dict(title='配色介绍', body='蓝色和白色两种配色', asset='使用实拍素材', kind='介绍'))
@@ -208,7 +211,12 @@ class Social(unittest.TestCase):
         return json.loads(text) if text else {}
 
     def post(self, payload, code=200, key=None):
-        return self.api('/posts', payload, POST, code, **{'Idempotency-Key': key or payload['job_id']})
+        return self.api('/posts', payload, POST, code, **{'Idempotency-Key': key or payload['job_id'],'X-QCOPC-Scope': SCOPES.get(payload['platform'],'invalid')})
+
+    def test_changed_channel_cannot_consume_prior_consent(self):
+        self.start(QCO_TG_CHAT_ID="-10099")
+        self.post(job(),412)
+        self.assertFalse(self.provider.calls)
 
     def test_host_dispatch(self):
         self.start()
@@ -218,7 +226,7 @@ class Social(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith('QCO_')}
         env.update(QCO_BIND=LOCAL + ':0', QCO_DATA_DIR=self.env['QCO_DATA_DIR'], QCO_TOKEN=host.token,
                    QCO_PUBLISH_URL=f'http://{LOCAL}:{self.port}/posts', QCO_PUBLISH_ACCOUNT='brand',
-                   QCO_PUBLISH_TOKEN=POST, QCO_PUBLISH_ALLOWLIST='Telegram,Mastodon')
+                   QCO_PUBLISH_TOKEN=POST, QCO_PUBLISH_SCOPES=json.dumps(SCOPES), QCO_PUBLISH_ALLOWLIST='Telegram,Mastodon')
         host.process = subprocess.Popen([str(smoke.BINARY)], stdout=subprocess.PIPE, env=env, text=True)
         try:
             host.port = int(host.process.stdout.readline().strip().split(':')[-1])

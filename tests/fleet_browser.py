@@ -1,0 +1,175 @@
+"""Real owner UI, coordinator and production workers on an isolated loopback network.
+
+Build qcopc, install Playwright/Chromium and run python3 tests/fleet_browser.py.
+Set QCO_TEST_IMAGES to keep screenshots of the desktop and phone layouts.
+"""
+import os
+from pathlib import Path
+import shutil
+import sys
+
+from playwright.sync_api import expect, sync_playwright
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet
+
+
+PRODUCT = "青屿便携音箱"
+TITLE = "新品宣发与海报制作"
+
+
+def run(case, page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_default_timeout(10_000)
+    page.on("dialog", lambda dialog: dialog.accept() if dialog.type == "confirm" else dialog.dismiss())
+
+    def capture(name):
+        folder = os.environ.get("QCO_TEST_IMAGES")
+        if folder:
+            # Let transient confirmation messages disappear before capture.
+            expect(page.locator("#toast")).to_have_text("", timeout=7000)
+            output = Path(folder)
+            output.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=output / f"fleet-{name}.png", animations="disabled")
+
+    def click(action):
+        page.locator(f'[data-action="{action}"]:visible').first.click()
+
+    def visit(route):
+        page.goto(f"{case.server}/#{route}")
+        page.locator(f'a[aria-current="page"][href="#{route}"]').first.wait_for(state="attached")
+        page.locator(".fleetRow").first.wait_for()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (
+            route, page.viewport_size
+        )
+        assert page.locator(".fleetRow, .fleetNode").evaluate_all(
+            "rows => rows.every(e => e.getBoundingClientRect().right <= innerWidth + 1)"
+        ), (route, page.viewport_size)
+
+    def inspect_preview():
+        click("previewAsset")
+        image = page.locator(".fleetPreview img")
+        image.wait_for()
+        image.evaluate("img => img.decode()")
+        assert image.evaluate("img => [img.naturalWidth, img.naturalHeight]") == [720, 1280]
+        assert page.locator("#sheet").evaluate("el => el.scrollWidth <= el.clientWidth")
+        # Verify that the worker used the uploaded fixture, not the fallback
+        # artwork. Its center pixel in fleet.png() is exactly #003480.
+        pixel = image.evaluate("""img => {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 360, 418, 1, 1, 0, 0, 1, 1);
+            return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+        }""")
+        assert pixel == [0, 52, 128, 255], pixel
+
+    page.goto(case.server)
+    page.locator("#login input").fill(case.keys["owner"])
+    page.locator("#login button").click()
+    click("new")
+    form = page.locator("#create")
+    for key, value in {
+        "title": TITLE, "product": PRODUCT, "audience": "日常通勤人群",
+        "selling_points": "轻便机身，双声道立体声", "price": "399",
+        "cost": "120", "stock": "100",
+    }.items():
+        form.locator(f'[name="{key}"]').fill(value)
+    for option in form.locator('[name="platforms"]').all():
+        option.set_checked(option.get_attribute("value") == "小红书")
+    form.locator('[name="node_copy"]').check()
+    form.locator('[name="creative"]').select_option("poster")
+    upload = form.locator('[name="source"]')
+    expect(upload).to_be_visible()
+    upload.set_input_files({"name": "fixture.png", "mimeType": "image/png", "buffer": fleet.png()})
+    expect(form.locator('[name="auto_publish"]')).not_to_be_checked()
+    with page.expect_response(case.server + "/api/fleet/upload") as uploaded, \
+            page.expect_response(case.server + "/api/goals") as created:
+        form.locator('[type="submit"]').click()
+    assert uploaded.value.ok and created.value.ok, (uploaded.value.status, created.value.status)
+    source = uploaded.value.json()["id"]
+    goal, = created.value.json()["goals"]
+    assert goal["node_copy"] and goal["creative"] == "poster" and goal["source_id"] == source
+    assert not goal["auto_publish"]
+    expect(page.locator("#sheet")).not_to_be_visible()
+
+    state = case.wait(lambda s: len(s["fleet"]["tasks"]) == 2 and
+                      all(t["state"] == "done" for t in s["fleet"]["tasks"]) and
+                      any(j["kind"] == "content" and j["status"] == "ready" for j in s["jobs"]), 60)
+    tasks = {t["cap"]: t for t in state["fleet"]["tasks"]}
+    assert tasks["copy"]["node"] == "a" and tasks["poster"]["node"] == "studio"
+    assert len(case.prompts) == 1 and case.images == 0 and not case.posts
+    assert not {"cost_cents", "source_id", "source_base64"} & case.prompts[0].keys()
+
+    visit("agent")
+    expect(page.locator(".fleetRow")).to_have_count(2)
+    expect(page.locator(".fleetRow .stamp")).to_have_text(["已交付", "已交付"])
+    capture("tasks")
+    visit("media")
+    page.locator(".mediaCard").click()
+    expect(page.locator("#draft textarea[name=body]")).to_have_value(case.prompts[0]["draft"]["body"])
+    click("close")
+    inspect_preview()
+    capture("preview")
+    with page.expect_download() as download:
+        page.locator("#sheet a[download]").click()
+    asset = tasks["poster"]
+    result = download.value
+    assert result.suggested_filename.endswith(".png")
+    saved = result.path().read_bytes()
+    assert len(saved) == asset["size"]
+    assert saved == case.call("/fleet/assets/" + asset["id"])
+    if page.locator("#sheet").is_visible():
+        click("close")
+
+    visit("devices")
+    studio = page.locator(".fleetNode").filter(has_text="studio")
+    capture("nodes")
+    studio.locator('[data-action="disableNode"]').click()
+    expect(studio.get_by_text("已停用", exact=True)).to_be_visible()
+    assert next(n for n in case.call("/state")["fleet"]["nodes"] if n["name"] == "studio")["score"]["disabled"]
+    studio.locator('[data-action="enableNode"]').click()
+    expect(studio.locator('[data-action="disableNode"]')).to_be_visible()
+    assert not next(n for n in case.call("/state")["fleet"]["nodes"] if n["name"] == "studio")["score"]["disabled"]
+
+    for width in (320, 390, 768):
+        page.set_viewport_size({"width": width, "height": 850})
+        for route in ("agent", "devices", "media"):
+            visit(route)
+            if width == 390:
+                capture("phone-" + route)
+        inspect_preview()
+        if width == 390:
+            capture("phone-preview")
+        click("close")
+
+    assert not errors, errors
+    assert not case.posts and not case.leak
+    print("Fleet browser passed: PNG upload, copy and poster workers, preview, download, "
+          "node suspension and resumption, desktop and mobile layouts.")
+
+
+def main():
+    case = fleet.Fleet()
+    try:
+        case.setUp()
+        # Only poster capability is needed here, so FFmpeg is optional.
+        case.regs["studio"] = ["poster"]
+        case.worker("a")
+        case.worker("studio")
+        case.wait(lambda s: {"a", "studio"} <= {
+            n["name"] for n in s["fleet"]["nodes"] if n["online"]
+        })
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            try:
+                run(case, browser.new_page(viewport={"width": 1440, "height": 950}, locale="zh-CN"))
+            finally:
+                browser.close()
+    finally:
+        case.doCleanups()
+
+
+if __name__ == "__main__":
+    main()

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -137,6 +139,18 @@ class HubTest(unittest.TestCase):
                          headers={"Stripe-Signature": f"t={t},v1={'0' * 64},v1={sig}"},
                          status=status, token=False)
 
+    def backend_state(self, name):
+        return self.call(name, token=self.backend[name], port=self.ports[name])
+
+    def wait_paused(self, name, timeout=14):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.backend_state(name)
+            if state["paused"]:
+                return state
+            time.sleep(0.1)
+        self.fail("Expected the hub to suspend the inactive backend")
+
     def test_host_credentials_backend_auth_and_independent_data(self):
         self.call("unconfigured.example.test", token=False, status=421)
         self.call("alpha", status=401, token=False)
@@ -177,7 +191,43 @@ class HubTest(unittest.TestCase):
         self.tenants[0]["port"] = insecure
         self.start()
         self.call("alpha", status=502)
+        self.call("alpha", "/api/emergency-pause", {}, status=502)
+        self.assertFalse(self.call(HOST, token=False, port=insecure)["paused"])
         self.call("beta")
+
+    def test_automatic_pause_and_authenticated_emergency(self):
+        # No active subscription at startup. The watcher requires no browser.
+        for name in self.owner:
+            self.wait_paused(name, 4)
+        ts = int(time.time()) - 60
+        for name in self.owner:
+            self.signed(self.event(name, ts))
+            self.assertTrue(self.call(name)["paused"])
+            self.assertFalse(self.call(name, "/api/pause", {"paused": False})["paused"])
+        self.signed(self.event("alpha", ts + 1, status="past_due"))
+        self.call("alpha", "/api/emergency-pause", {}, token=False, status=401)
+        self.call("alpha", "/api/emergency-pause", {}, token=self.owner["beta"], status=401)
+        self.call("alpha", "/api/emergency-pause", {"paused": False}, status=400)
+        self.call("alpha", "/api/pause", {"paused": False}, status=402)
+        self.call("alpha", "/api/state", status=402)
+        self.assertEqual(self.call("alpha", "/api/emergency-pause", {}), {"paused": True})
+        first = self.backend_state("alpha")
+        self.assertTrue(first["paused"])
+        self.assertEqual(self.call("alpha", "/api/emergency-pause", {}), {"paused": True})
+        self.assertEqual(self.backend_state("alpha")["events"], first["events"])
+        self.assertFalse(self.call("beta")["paused"])
+        # Restore the entitlement only. The owner must explicitly resume.
+        self.signed(self.event("alpha", ts + 2))
+        self.assertTrue(self.call("alpha")["paused"])
+        self.assertFalse(self.call("alpha", "/api/pause", {"paused": False})["paused"])
+        self.signed(self.event("alpha", ts + 3, until=int(time.time()) + 2))
+        # No further requests through the hub until its periodic expiry check.
+        self.wait_paused("alpha")
+        self.call("alpha", status=402)
+        self.assertFalse(self.call("beta")["paused"])
+        self.signed(self.event("alpha", ts + 4))
+        self.assertTrue(self.call("alpha")["paused"])
+        self.assertFalse(self.call("alpha", "/api/pause", {"paused": False})["paused"])
 
     def test_signed_events_concurrent_replay_expiry_revocation_and_restart(self):
         ts = int(time.time()) - 120
@@ -223,6 +273,50 @@ class HubTest(unittest.TestCase):
         self.signed(revoked)
         self.assertEqual(self.signed(self.event("alpha", ts + 4))["action"], "stale")
         self.call("alpha", status=402)
+
+    def test_large_json_and_oversize_response(self):
+        # A provider with a valid token returns a large authenticated JSON result.
+        # For an oversized response, detect the limit before waiting for its body.
+        self.signed(self.event("alpha", int(time.time())))
+        self.stop(self.proc)
+        expected = "Bearer " + self.backend["alpha"]
+
+        class Backend(BaseHTTPRequestHandler):
+            oversized = False
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path != "/api/state" or self.headers.get("Authorization") != expected:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if self.oversized:
+                    self.send_header("Content-Length", str(32 * 1024 * 1024 + 1))
+                    self.end_headers()
+                else:
+                    raw = b'{"ok":true}' + b" " * (16 * 1024 * 1024)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        with ThreadingHTTPServer((HOST, 0), Backend) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.tenants[0]["port"] = server.server_port
+                self.start()
+                self.assertEqual(self.call("alpha"), {"ok": True})
+                Backend.oversized = True
+                error = self.call("alpha", status=507)["error"]
+                self.assertIn("32 MiB", error)
+                self.assertIn("核对", error)
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ jobs:
           python3 tests/hub.py
           python3 tests/update.py
           python3 tests/social.py
+          python3 tests/inbox.py
 
   packages:
     if: github.event_name != 'pull_request'

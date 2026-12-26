@@ -115,6 +115,16 @@ async function request(endpoint, data) {
       redirect:'error', body:data?JSON.stringify(data):undefined, signal:controller.signal});
     if(res.status===401){const invalid=!!token;forget();if(invalid)showLogin('令牌无效或已过期，请核对后重试。');throw Error('需要有效令牌')}
     const json=await res.json();
+    if([402,507].includes(res.status)&&endpoint!=='emergency-pause'){
+      requestEpoch++;authNeeded=true;snapshot=null;lastVersion='';
+      if(sheet.open)sheet.close();
+      sheet.replaceChildren();
+      app.innerHTML=`<div class="connect"><div class="brand">${logo}</div><h2>工作台访问受限</h2><p>${esc(json.error)}</p>
+        <p>可立即停止主机的新派工。在途操作及独立渠道服务仍需核实。</p>
+        ${btn('emergency','紧急暂停主机','btn primary block','pause')}<p role="status" id="stopResult"></p>
+        ${btn('reload','重新连接')}${btn('logout','切换登录')}</div>`;
+      throw Error('访问受限');
+    }
     if(!res.ok)throw Error(json.error||'操作失败，请稍后重试。');
     return json;
   }catch(e){
@@ -192,6 +202,7 @@ function render(){
   </aside><main><div class="view">
     <header><div class="heading"><h1>${pages[page]}</h1><span class="mode ${paused||offline?'paused':''}"><i></i>${banner}</span></div>
     <div class="controls">
+    ${snapshot.inbox&&page==='home'?btn('inbox','收件箱','btn','bell','','aria-label="收件箱"'):''}
     ${page==='erp'?'<button class="btn primary" data-erp="order">新建订单</button>':page==='desk'?btn('delegate','新建委派','btn primary','plus'):btn('new','新建目标','btn primary','plus')}
     ${btn('pause',snapshot.paused?'恢复全部':'暂停全部','btn',snapshot.paused?'play':'pause','',snapshot.paused?'aria-label="恢复全部"':'aria-label="暂停全部"')}
     </div></header>
@@ -449,7 +460,7 @@ function devices(){
     <div class="featureicon">${icon(w.local?'computer':'devices',24)}</div>
     <div><b>${esc(w.name)}</b><p>${w.local?'自动调度、规则验收和本地计算':esc(w.capabilities.map(c=>c==='content'?'宣发文案':c).join('、'))+' · 最近在线 '+clock(w.last_seen)}</p></div>
     ${stamp(w.online?'在线':'离线',w.online?'mint':'quiet')}</div>`).join('');
-  return fleetPanel()+section('执行设备','devices',list)+section('接入能力','agent',dataRows([
+  return (snapshot.inbox?section('社媒互动','bell','<p class="hint">查看私信与评论，手动同步及回复。</p>',btn('inbox','打开收件箱','btn small','bell')):'')+fleetPanel()+section('执行设备','devices',list)+section('接入能力','agent',dataRows([
     ['外部模型',snapshot.models.join('、')||'未配置，使用本地模板'],
     ['实发白名单',snapshot.publishable.join('、')||'尚未启用'],
     ['访问模式',token?'令牌登录':'本机直连']
@@ -521,7 +532,8 @@ async function submitGoal(form){
     if(config.publish_target!==snapshot.publish_target)return warn('账号配置已变更，请重新打开表单。');
     if(config.platforms.some(p=>!snapshot.publishable.includes(p)))return warn('请仅勾选白名单内渠道，或关闭自动发布。');
     const when=config.start_at?clock(config.start_at):'现在';
-    if(!confirm(`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n首条排期为${when}，间隔 ${config.interval_min} 分钟。${config.creative?"素材制作结束后不再单独审图。":""}通过质检后将自动发出，已提交的操作无法撤回。`))return;
+    const destinations=config.platforms.map(p=>snapshot.publish_scopes[p]).filter(Boolean).join('、');
+    if(!confirm(`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n${destinations?"目标 "+destinations+"\n":""}首条排期为${when}，间隔 ${config.interval_min} 分钟。${config.creative?"素材制作结束后不再单独审图。":""}通过质检后将自动发出，已提交的操作无法撤回。`))return;
   }
   const source=data.get('source');
   if(source?.size&&['poster','video'].includes(config.creative)){
@@ -650,8 +662,19 @@ document.addEventListener('click',event=>{
     case 'close':sheet.close();break;
     case 'more':openSheet('更多',`<div class="navlist">${Object.keys(pages).map(k=>navLink(k)).join('')}${token?btn('logout','断开登录','sideinfo','logout'):''}</div>`);break;
     case 'logout':forget();break;
+    case 'reload':refresh(true);break;
+    case 'emergency':{
+      const status=$('#stopResult');
+      el.disabled=true;
+      request('emergency-pause',{}).then(data=>{
+        if(!data.paused)throw Error('急停结果不明，请核实主机状态。');
+        status.textContent='主机已确认暂停新派工。';
+      }).catch(e=>{status.textContent=e.message;el.disabled=false});
+      break;
+    }
     case 'sync':case 'retry':refresh();break;
     case 'page':go(id);break;
+    case 'inbox':window.openInbox();break;
     case 'delegate':newAssignment();break;
     case 'work':showAssignment(id);break;
     case 'daily':dailyReport();break;

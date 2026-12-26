@@ -88,7 +88,7 @@ class Fleet(unittest.TestCase):
         env=dict(self.env,**keys,QCO_BIND="127.0.0.1:0",QCO_TOKEN=self.keys["owner"],
                  QCO_DATA_DIR=self.tmp.name,QCO_NODES=json.dumps(regs),
                  QCO_PUBLISH_TOKEN=self.keys["bridge"],QCO_PUBLISH_ACCOUNT="opctest",
-                 QCO_PUBLISH_ALLOWLIST="Telegram",QCO_PUBLISH_URL=self.tools+"/posts")
+                 QCO_PUBLISH_SCOPES=json.dumps({"Telegram":"tg:123:-456:0"}), QCO_PUBLISH_ALLOWLIST="Telegram",QCO_PUBLISH_URL=self.tools+"/posts")
         self.srv=subprocess.Popen([smoke.BINARY],env=env,stdout=subprocess.PIPE)
         self.addCleanup(self.srv.stdout.close)
         self.addCleanup(stop,self.srv)

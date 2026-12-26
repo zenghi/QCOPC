@@ -55,11 +55,16 @@ async fn main() -> Result<()> {
         tokens.erp.is_none() || tokens.owner.is_some(),
         "外部订单导入须同时设置 QCO_TOKEN"
     );
+    ensure!(
+        secret("QCO_SOCIAL_INBOX_TOKEN")?.is_none() || tokens.owner.is_some(),
+        "收件箱必须设置 QCO_TOKEN"
+    );
     let mut bridges = Connectors::from_env()?;
     ensure!(
         allowed.iter().all(|v| PLATFORMS.contains(&v.as_str())),
         "发布白名单存在未知平台"
     );
+    bridges.check_scopes(&allowed)?;
     if !allowed.is_empty() {
         ensure!(bridges.can_publish(), "请同时配置发布桥和令牌")
     }

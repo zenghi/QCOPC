@@ -81,6 +81,7 @@ impl Plan {
             kind: "资料".into(),
         };
         crate::content::inspect("微信公众号", &d).is_empty()
+            && crate::content::inspect_price(&d, self.price_cents).is_empty()
     }
 
     pub fn validate(&self, models: bool, allowed: &[String]) -> Validation<()> {

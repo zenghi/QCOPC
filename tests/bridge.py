@@ -137,7 +137,7 @@ class BridgeTest(unittest.TestCase):
                    QCO_TOKEN=self.keys["owner"], QCO_MODELS=json.dumps(models),
                    QCO_FIRST_KEY=self.keys[FIRST], QCO_SECOND_KEY=self.keys[SECOND],
                    QCO_PUBLISH_TOKEN=self.keys[PUBLISH], QCO_PUBLISH_URL=self.base + PUBLISH,
-                   QCO_PUBLISH_ALLOWLIST=",".join(channels), QCO_PUBLISH_ACCOUNT=account)
+                   QCO_PUBLISH_SCOPES=json.dumps({"X":"x:98765"}),QCO_PUBLISH_ALLOWLIST=",".join(channels), QCO_PUBLISH_ACCOUNT=account)
         # Bind port 0 in the child to avoid reserving and releasing a port before startup.
         with self.log.open("ab") as log:
             offset = log.tell()

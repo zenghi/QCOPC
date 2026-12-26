@@ -69,7 +69,10 @@ async fn protect(
         };
         request.extensions_mut().insert(name);
     } else if path.starts_with("/api/") {
-        let ok = if path == "/api/erp/import" {
+        let ok = if path == "/api/inbox/permit" {
+            crate::inbox::enabled()
+                && std::env::var("QCO_SOCIAL_INBOX_TOKEN").is_ok_and(|t| matches_token(headers, &t))
+        } else if path == "/api/erp/import" {
             tokens
                 .erp
                 .as_ref()
@@ -100,6 +103,16 @@ async fn protect(
 pub fn routes(state: Engine, tokens: Tokens) -> Router {
     Router::new()
         .merge(crate::erp::routes())
+        .merge(crate::inbox::routes())
+        .route(
+            "/inbox.js",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/inbox.js"),
+                )
+            }),
+        )
         .route(
             "/erp.js",
             get(async || {
@@ -158,6 +171,13 @@ pub fn routes(state: Engine, tokens: Tokens) -> Router {
         .route("/api/assignments/{id}/retry", post(retry_assignment))
         .route("/api/goals", post(create))
         .route("/api/pause", post(pause))
+        .route("/api/emergency-pause", post(emergency_pause))
+        .route(
+            "/api/inbox/permit",
+            get(async |State(e): State<Engine>| {
+                Json(json!({"enabled":e.store.read(|l|!l.paused)}))
+            }),
+        )
         .route("/api/goals/{id}/pause", post(pause_goal))
         .route("/api/goals/{id}/order", post(order))
         .route("/api/goals/{id}/stock", post(stock))
@@ -215,6 +235,23 @@ async fn create(State(e): State<Engine>, p: Input<Plan>) -> Response {
             l.create(plan, &e.model_profile, &e.allowed, &e.target)
         }),
     )
+}
+// Keep this route independent of snapshot size and subscription status.
+async fn emergency_pause(State(e): State<Engine>, p: Input<Retry>) -> Response {
+    reply(body(p).and_then(|_| {
+        if !e.store.read(|l| l.paused) {
+            e.store.change(|l| {
+                l.paused = true;
+                l.log(
+                    "",
+                    "已紧急暂停主机新派工，请核实在途操作与独立渠道服务",
+                    "warn",
+                );
+                Ok(())
+            })?;
+        }
+        Ok(json!({"paused":true}))
+    }))
 }
 async fn pause(State(e): State<Engine>, p: Input<Toggle>) -> Response {
     after(

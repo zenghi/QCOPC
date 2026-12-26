@@ -1,7 +1,7 @@
 //! Optional outbound APIs. Text generation may fail over. Publishing is a single attempt.
 //! Never surface an upstream error, URL, response body, or credential to the operator.
 use crate::content::Draft;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION},
     Client, Response, StatusCode,
@@ -25,6 +25,8 @@ pub struct Connectors {
     client: Client,
     models: Vec<Model>,
     publisher: Option<Endpoint>,
+    x_bridge: Option<Endpoint>,
+    pub scopes: std::collections::BTreeMap<String, String>,
     model_timeout: Duration,
     protected: Arc<[String]>,
 }
@@ -104,9 +106,11 @@ impl Connectors {
     fn configure(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
         // Validate the actual values, not just names. A second environment variable
         // can refer to the same secret. No privileged token belongs in a model header.
-        const RESERVED: [&str; 5] = [
+        const RESERVED: [&str; 7] = [
             "QCO_TOKEN",
             "QCO_ERP_IMPORT_TOKEN",
+            "QCO_SOCIAL_INBOX_TOKEN",
+            "QCO_X_BRIDGE_TOKEN",
             "QCO_WORKER_TOKEN",
             "QCO_PUBLISH_TOKEN",
             "QCO_X_USER_TOKEN",
@@ -193,6 +197,14 @@ impl Connectors {
             (None, None) => None,
             _ => return Err(anyhow!("请同时设置 QCO_PUBLISH_URL 和 QCO_PUBLISH_TOKEN")),
         };
+        let x_bridge = match (read("QCO_X_BRIDGE_URL")?, read("QCO_X_BRIDGE_TOKEN")?) {
+            (Some(url), Some(token)) if token.len() >= 32 => Some(Endpoint::new(&url, &token)?),
+            (None, None) => None,
+            _ => return Err(anyhow!("请同时配置 X 专用桥地址和独立令牌")),
+        };
+        let scopes =
+            serde_json::from_str(&read("QCO_PUBLISH_SCOPES")?.unwrap_or_else(|| "{}".into()))
+                .context("QCO_PUBLISH_SCOPES 应为渠道到发布目标的 JSON 对象")?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -204,6 +216,8 @@ impl Connectors {
             client,
             models,
             publisher,
+            x_bridge,
+            scopes,
             model_timeout: MODEL_TIMEOUT,
             protected: protected.into(),
         };
@@ -251,6 +265,42 @@ impl Connectors {
             .collect()
     }
 
+    pub fn check_scopes(&self, channels: &[String]) -> Result<()> {
+        for key in channels {
+            if matches!(key.as_str(), "Telegram" | "Mastodon" | "X") {
+                ensure!(
+                    self.scopes.contains_key(key),
+                    "请通过 QCO_PUBLISH_SCOPES 绑定 {key} 的实际账号标识"
+                );
+            }
+        }
+        for (key, s) in &self.scopes {
+            let valid = match key.as_str() {
+                "X" => s
+                    .strip_prefix("x:")
+                    .is_some_and(|v| !v.starts_with('0') && v.parse::<u64>().is_ok()),
+                "Telegram" => {
+                    s.starts_with("tg:")
+                        && s.split(':').count() == 4
+                        && s.split(':').skip(1).all(|n| n.parse::<i64>().is_ok())
+                }
+                "Mastodon" => {
+                    s.starts_with("md:https://")
+                        && s.rsplit_once(':')
+                            .is_some_and(|(_, id)| id.parse::<u64>().is_ok())
+                }
+                _ => false,
+            };
+            ensure!(
+                valid
+                    && s.len() <= 400
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+                    && !self.contains_secret(s),
+                "发布账号标识无效或含凭证"
+            );
+        }
+        Ok(())
+    }
     pub fn can_publish(&self) -> bool {
         self.publisher.is_some()
     }
@@ -271,7 +321,13 @@ impl Connectors {
                 && !self.contains_secret(account),
             "QCO_PUBLISH_ACCOUNT 应为非敏感账号标识，限 1 至 48 个字母、数字、汉字或 @._-"
         );
-        let fingerprint = ring::digest::digest(&ring::digest::SHA256, ep.url.as_str().as_bytes());
+        let binding = json!([
+            ep.url.as_str(),
+            self.x_bridge.as_ref().map(|x| x.url.as_str()),
+            self.scopes
+        ]);
+        let fingerprint =
+            ring::digest::digest(&ring::digest::SHA256, binding.to_string().as_bytes());
         let suffix: String = fingerprint.as_ref()[..12]
             .iter()
             .map(|v| format!("{v:02x}"))
@@ -432,12 +488,21 @@ impl Connectors {
 
     /// The caller must persist the job ID before this call. Do not retry on Err.
     pub async fn publish(&self, key: &str, input: Value) -> Result<String, String> {
-        let endpoint = self.publisher.as_ref().ok_or("未配置发布桥")?;
+        let channel = input["platform"].as_str().unwrap_or_default();
+        let endpoint = (if channel == "X" {
+            self.x_bridge.as_ref().or(self.publisher.as_ref())
+        } else {
+            self.publisher.as_ref()
+        })
+        .ok_or("未配置发布桥")?;
         if !valid_id(key) || self.contains_secret(key) || self.sensitive(&input) {
             return Err("发布标识或资料无效，未发送".into());
         }
-        let response = endpoint
-            .post(&self.client)
+        let mut request = endpoint.post(&self.client);
+        if let Some(scope) = self.scopes.get(channel) {
+            request = request.header("X-QCOPC-Scope", scope)
+        }
+        let response = request
             .timeout(PUBLISH_TIMEOUT)
             .header("Idempotency-Key", key)
             .json(&input)

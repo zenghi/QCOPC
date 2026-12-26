@@ -73,6 +73,11 @@ async fn publish(
     let key = &job.job_id;
     let uuid = Uuid::parse_str(key).map_err(|_| BAD)?;
     let scope = s.cfg.scope(&job.platform).ok_or(BAD)?;
+    if headers.get_all("x-qcopc-scope").iter().count() != 1
+        || headers.get("x-qcopc-scope").and_then(|v| v.to_str().ok()) != Some(scope.as_str())
+    {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    }
     if uuid.is_nil()
         || uuid.to_string() != *key
         || headers.get_all("Idempotency-Key").iter().count() != 1

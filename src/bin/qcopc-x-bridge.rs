@@ -137,6 +137,36 @@ impl Bridge {
         }
     }
 
+    async fn account_matches(&self, expected: &str) -> bool {
+        #[cfg(not(test))]
+        let url = "https://api.x.com/2/users/me";
+        #[cfg(test)]
+        let url = self.mock_url.replace("/2/tweets", "/2/users/me");
+        let Ok(mut r) = self
+            .client
+            .get(url)
+            .bearer_auth(&self.user_token)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if r.status() != StatusCode::OK {
+            return false;
+        }
+        let mut bytes = vec![];
+        loop {
+            match r.chunk().await {
+                Ok(Some(c)) if bytes.len() + c.len() <= 65536 => bytes.extend_from_slice(&c),
+                Ok(None) => break,
+                _ => return false,
+            }
+        }
+        serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|v| v["data"]["id"] == expected && v["errors"].is_null())
+    }
+
     async fn send_once(&self, text: &str) -> Option<String> {
         #[cfg(not(test))]
         let url = "https://api.x.com/2/tweets";
@@ -203,7 +233,16 @@ async fn publish(
         return Err(StatusCode::BAD_REQUEST);
     }
     // Compare the typed, canonical request. Never persist the incoming auth header.
-    let payload = serde_json::to_string(&job).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let account = headers
+        .get("x-qcopc-scope")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("x:"))
+        .filter(|v| !v.starts_with('0') && v.parse::<u64>().is_ok())
+        .ok_or(StatusCode::PRECONDITION_FAILED)?;
+    if headers.get_all("x-qcopc-scope").iter().count() != 1 {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    }
+    let payload = serde_json::to_string(&(account, &job)).map_err(|_| StatusCode::BAD_REQUEST)?;
     if [
         &job.product,
         &job.draft.body,
@@ -220,6 +259,9 @@ async fn publish(
     let receipt = match bridge.reserve(&job.job_id, &payload)? {
         Some(existing) => existing,
         None => {
+            if !bridge.account_matches(account).await {
+                return Err(StatusCode::PRECONDITION_FAILED);
+            }
             let id = bridge
                 .send_once(&job.draft.body)
                 .await
@@ -299,26 +341,31 @@ mod tests {
     #[tokio::test]
     async fn post_only_the_text_and_do_not_replay_success_or_ambiguity() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let fake = Router::new().route(
-            "/2/tweets",
-            post(move |headers: HeaderMap, Json(data): Json<Value>| {
-                let tx = tx.clone();
-                async move {
-                    let status = if data["text"] == "wrong status" {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::CREATED
-                    };
-                    let reply = if data["text"] == "missing id" {
-                        json!({"data":{}})
-                    } else {
-                        json!({"data":{"id":"1234"}})
-                    };
-                    tx.send((headers, data)).unwrap();
-                    (status, Json(reply))
-                }
-            }),
-        );
+        let fake = Router::new()
+            .route(
+                "/2/users/me",
+                axum::routing::get(async || Json(json!({"data":{"id":"1111"}}))),
+            )
+            .route(
+                "/2/tweets",
+                post(move |headers: HeaderMap, Json(data): Json<Value>| {
+                    let tx = tx.clone();
+                    async move {
+                        let status = if data["text"] == "wrong status" {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::CREATED
+                        };
+                        let reply = if data["text"] == "missing id" {
+                            json!({"data":{}})
+                        } else {
+                            json!({"data":{"id":"1234"}})
+                        };
+                        tx.send((headers, data)).unwrap();
+                        (status, Json(reply))
+                    }
+                }),
+            );
         let mut b = bridge();
         b.mock_url = format!("{}/2/tweets", serve(fake).await);
         let url = format!("{}/posts", serve(routes(b)).await);
@@ -327,6 +374,7 @@ mod tests {
             client
                 .post(&url)
                 .bearer_auth(token)
+                .header("X-QCOPC-Scope", "x:1111")
                 .header("Idempotency-Key", key)
                 .json(data)
                 .send()
@@ -355,6 +403,19 @@ mod tests {
         );
         assert!(rx.is_empty());
         job["draft"]["body"] = json!("hello");
+        let mut wrong = job.clone();
+        wrong["job_id"] = json!(Uuid::new_v4().to_string());
+        let bad_scope = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("X-QCOPC-Scope", "x:2222")
+            .header("Idempotency-Key", wrong["job_id"].as_str().unwrap())
+            .json(&wrong)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_scope.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(rx.is_empty());
         for _ in 0..2 {
             let response = send(&id, &job, TOKEN).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);

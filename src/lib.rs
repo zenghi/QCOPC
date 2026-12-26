@@ -7,4 +7,5 @@ pub mod domain;
 pub mod engine;
 pub mod erp;
 pub mod fleet;
+pub mod inbox;
 pub mod store;

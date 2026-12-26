@@ -25,9 +25,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
+use tokio::time::{interval, MissedTickBehavior};
 use uuid::Uuid;
 
 const GATEWAY: StatusCode = StatusCode::BAD_GATEWAY;
+const MAX_JSON: usize = 32 * 1024 * 1024;
 struct Hub {
     config: Configured,
     ledger: Ledger,
@@ -97,7 +99,12 @@ fn owner_route(method: &Method, path: &str) -> bool {
     }
     let parts = path[5..].split('/').collect::<Vec<_>>();
     match parts.as_slice() {
-        ["state"] => is_get,
+        ["state"] | ["inbox"] => is_get,
+        ["inbox", "sync"] => is_post,
+        ["inbox", "page", page] => {
+            is_get && page.len() <= 5 && page.bytes().all(|b| b.is_ascii_digit())
+        }
+        ["inbox", id, "reply"] => is_post && Uuid::parse_str(id).is_ok(),
         ["pause" | "goals" | "assignments"] => is_post,
         ["assignments", id, "pause" | "retry"]
         | ["goals", id, "pause" | "stock" | "order"]
@@ -121,6 +128,7 @@ fn static_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("../../web/index.html"),
         ),
         "/app.js" => (js, include_bytes!("../../web/app.js")),
+        "/inbox.js" => (js, include_bytes!("../../web/inbox.js")),
         "/erp.js" => (js, include_bytes!("../../web/erp.js")),
         "/fleet.js" => (js, include_bytes!("../../web/fleet.js")),
         "/style.css" => (css, include_bytes!("../../web/style.css")),
@@ -156,11 +164,18 @@ async fn receive(request: Request, limit: usize) -> Result<Bytes, StatusCode> {
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
 }
 
-async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, StatusCode> {
+async fn bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+    oversized: StatusCode,
+) -> Result<Vec<u8>, StatusCode> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(oversized);
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| GATEWAY)? {
         if chunk.len() > limit - bytes.len() {
-            return Err(GATEWAY);
+            return Err(oversized);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -168,6 +183,72 @@ async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8
 }
 
 impl Hub {
+    // Never send a backend credential to a service accidentally launched in
+    // anonymous local mode. This check applies to background requests too.
+    async fn checked_backend(&self, tenant: &Tenant) -> Result<String, StatusCode> {
+        let base = format!("http://127.0.0.1:{}", tenant.port);
+        let probe = self
+            .client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|_| GATEWAY)?;
+        if probe.status() != StatusCode::UNAUTHORIZED {
+            return Err(GATEWAY);
+        }
+        Ok(base)
+    }
+
+    // A dedicated one-way operation. Never expose the backend's full snapshot
+    // or forward caller-supplied JSON when bypassing the subscription gate.
+    async fn emergency_pause(&self, tenant: &Tenant, automatic: bool) -> Result<(), StatusCode> {
+        let base = self.checked_backend(tenant).await?;
+        // A renewal may have arrived while the backend was being probed.
+        if automatic && self.ledger.state(tenant)?.0 {
+            return Ok(());
+        }
+        let response = self
+            .client
+            .post(format!("{base}/api/emergency-pause"))
+            .bearer_auth(&tenant.backend_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|_| GATEWAY)?;
+        if response.status() != StatusCode::OK {
+            return Err(GATEWAY);
+        }
+        let raw = bounded(response, 4096, GATEWAY).await?;
+        let value: Value = serde_json::from_slice(&raw).map_err(|_| GATEWAY)?;
+        if value["paused"] != true {
+            return Err(GATEWAY);
+        }
+        Ok(())
+    }
+
+    // One timer per enterprise so an unreachable backend cannot hold up others.
+    async fn watch_subscription(self: Arc<Self>, host: String) {
+        let tenant = &self.config.tenants[&host];
+        let mut timer = interval(Duration::from_secs(10));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut warned = false;
+        loop {
+            timer.tick().await;
+            let result = match self.ledger.state(tenant) {
+                Ok((true, _)) => Ok(()),
+                Ok((false, _)) => self.emergency_pause(tenant, true).await,
+                Err(status) => Err(status),
+            };
+            if result.is_err() && !warned {
+                eprintln!(
+                    "企业 {} 的订阅检查或自动暂停失败，请核对后端调度状态。网关将继续检查。",
+                    tenant.id
+                );
+            }
+            warned = result.is_err();
+        }
+    }
+
     async fn process(&self, req: Request) -> Result<Response, StatusCode> {
         let h = req.headers();
         let authority = header_once(h, "host").ok_or(StatusCode::MISDIRECTED_REQUEST)?;
@@ -204,7 +285,6 @@ impl Hub {
             .tenants
             .get(&host)
             .ok_or(StatusCode::MISDIRECTED_REQUEST)?;
-        let base = format!("http://127.0.0.1:{}", tenant.port);
         if let Some((mime, bytes)) = static_asset(&path) {
             if method != Method::GET {
                 return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -213,6 +293,14 @@ impl Hub {
         }
         if !authenticated(h, tenant) {
             return Err(StatusCode::UNAUTHORIZED);
+        }
+        if path == "/api/emergency-pause" && method == Method::POST {
+            let body = receive(req, 1024).await?;
+            if serde_json::from_slice::<Value>(&body).ok() != Some(json!({})) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            self.emergency_pause(tenant, false).await?;
+            return Ok(Json(json!({"paused":true})).into_response());
         }
         let (allowed, summary) = self.ledger.state(tenant)?;
         if path == "/api/subscription" && method == Method::GET {
@@ -240,18 +328,7 @@ impl Hub {
         } else {
             None
         };
-        // A backend accidentally launched without QCO_TOKEN is unsafe even on loopback.
-        // Verify that anonymous calls fail before attaching that tenant's backend credential.
-        let probe = self
-            .client
-            .get(format!("{base}/api/state"))
-            .send()
-            .await
-            .map_err(|_| GATEWAY)?;
-        if probe.status() != StatusCode::UNAUTHORIZED {
-            return Err(GATEWAY);
-        }
-        drop(probe);
+        let base = self.checked_backend(tenant).await?;
         // A slow upload or probe may cross the subscription deadline.
         if !self.ledger.state(tenant)?.0 {
             return Err(StatusCode::PAYMENT_REQUIRED);
@@ -288,11 +365,11 @@ impl Hub {
                     (header::CONTENT_TYPE, mime),
                     (header::CONTENT_DISPOSITION, "attachment"),
                 ],
-                bounded(resp, 8 * 1024 * 1024).await?,
+                bounded(resp, 8 * 1024 * 1024, GATEWAY).await?,
             )
                 .into_response());
         }
-        let raw = bounded(resp, 16 * 1024 * 1024).await?;
+        let raw = bounded(resp, MAX_JSON, StatusCode::INSUFFICIENT_STORAGE).await?;
         let value: Value = serde_json::from_slice(&raw).map_err(|_| GATEWAY)?;
         if !value.is_object() || has_secret(&value, tenant) {
             return Err(GATEWAY);
@@ -307,6 +384,9 @@ async fn gateway(State(hub): State<Arc<Hub>>, request: Request<Body>) -> Respons
             StatusCode::UNAUTHORIZED => "请输入有效的企业登录令牌",
             StatusCode::PAYMENT_REQUIRED => "企业订阅未生效或已到期，请联系管理员",
             StatusCode::MISDIRECTED_REQUEST => "域名未配置",
+            StatusCode::INSUFFICIENT_STORAGE => {
+                "企业数据响应超过网关 32 MiB 上限。请先核对上次操作结果，避免重复提交，并联系管理员归档历史数据。仍可使用紧急暂停。"
+            }
             StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => {
                 "服务暂不可用，请先核对上次操作结果"
             }
@@ -356,6 +436,9 @@ async fn main() -> Result<()> {
         ledger,
         client,
     });
+    for host in hub.config.tenants.keys() {
+        tokio::spawn(hub.clone().watch_subscription(host.clone()));
+    }
     let app = Router::new().fallback(gateway).with_state(hub);
     println!("QCOPC hub · http://{bound}");
     axum::serve(listener, app).await?;
