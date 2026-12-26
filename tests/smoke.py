@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / ("qcopc.exe" if os.name == "nt" else "qcopc")
 HOST = "127.0.0.1"
-PLATFORMS = "小红书 抖音 哔哩哔哩 微博 X 亚马逊 拼多多 视频号 微信公众号 快手 淘宝 京东 YouTube Instagram TikTok 1688".split()
+PLATFORMS = "小红书 抖音 哔哩哔哩 微博 X 亚马逊 拼多多 视频号 微信公众号 快手 淘宝 京东 YouTube Instagram TikTok 1688 Telegram Mastodon".split()
 
 
 def plan(**changes):
@@ -157,7 +157,7 @@ class Smoke(unittest.TestCase):
         for state in replies:
             self.assertEqual([g["id"] for g in state["goals"]], [gid])
             self.assertTrue(state["paused"])
-            self.assertEqual(len(state["jobs"]), 18)
+            self.assertEqual(len(state["jobs"]), len(PLATFORMS)+2)
             self.assertTrue(all(j["status"] == "queued" for j in state["jobs"]))
         self.api("/goals", {**request, "qty": 501}, reject=True)
         self.api(order_route, {"action": "confirm"}, reject=True)
@@ -166,7 +166,7 @@ class Smoke(unittest.TestCase):
         state = self.wait_for(lambda s: all(j["status"] in ("ready", "done", "blocked")
                                             for j in s["jobs"]))
         jobs = state["jobs"]
-        self.assertEqual(len({j["id"] for j in jobs}), 18)
+        self.assertEqual(len({j["id"] for j in jobs}), len(PLATFORMS)+2)
         self.assertTrue(all(j["goal_id"] == gid for j in jobs))
         self.assertTrue(all("lease" not in j and "expires" not in j for j in jobs))
         self.assertEqual([(j["kind"], j["status"]) for j in jobs if j["kind"] != "content"],

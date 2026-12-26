@@ -10,7 +10,7 @@ pub use self::checks::contains_private;
 pub use self::prices::inspect_price;
 pub use self::templates::generate;
 
-pub const PLATFORMS: [&str; 16] = [
+pub const PLATFORMS: [&str; 18] = [
     "小红书",
     "抖音",
     "哔哩哔哩",
@@ -27,6 +27,8 @@ pub const PLATFORMS: [&str; 16] = [
     "Instagram",
     "TikTok",
     "1688",
+    "Telegram",
+    "Mastodon",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -50,6 +52,8 @@ fn limits(platform: &str) -> (usize, usize) {
         "哔哩哔哩" => (80, 2000),
         "微博" => (36, 500),
         "X" => (72, 280),
+        "Telegram" => (80, 1024),
+        "Mastodon" => (80, 500),
         "亚马逊" => (160, 2000),
         "拼多多" | "淘宝" => (30, 3000),
         "视频号" => (30, 500),

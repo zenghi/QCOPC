@@ -13,7 +13,7 @@ fn demo(platform: &str) -> Draft {
 
 #[test]
 fn platform_order_and_listing_group_are_stable() {
-    assert_eq!(PLATFORMS.join("、"), "小红书、抖音、哔哩哔哩、微博、X、亚马逊、拼多多、视频号、微信公众号、快手、淘宝、京东、YouTube、Instagram、TikTok、1688");
+    assert_eq!(PLATFORMS.join("、"), "小红书、抖音、哔哩哔哩、微博、X、亚马逊、拼多多、视频号、微信公众号、快手、淘宝、京东、YouTube、Instagram、TikTok、1688、Telegram、Mastodon");
     let names: Vec<_> = PLATFORMS.into_iter().filter(|p| is_listing(p)).collect();
     assert_eq!(names, ["亚马逊", "拼多多", "淘宝", "京东", "1688"]);
     assert!(!is_listing("未接入"));
