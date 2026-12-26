@@ -1,0 +1,52 @@
+name: QCOPC
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup update stable --no-self-update
+          rustup component add clippy rustfmt
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --bins
+      - name: Exercise the server and workers on loopback
+        run: |
+          python3 tests/smoke.py
+          python3 tests/workers.py
+          python3 tests/bridge.py
+          python3 tests/assignments.py
+
+  packages:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo build --locked --release --bins
+      - run: python3 scripts/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QCOPC-${{ matrix.os }}
+          path: target/packages/*
+          if-no-files-found: error
+          retention-days: 14
