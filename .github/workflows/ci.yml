@@ -31,6 +31,12 @@ jobs:
           python3 tests/workers.py
           python3 tests/bridge.py
           python3 tests/assignments.py
+          python3 tests/fleet.py
+          python3 tests/erp.py
+          python3 tests/shopify.py
+          python3 tests/hub.py
+          python3 tests/update.py
+          python3 tests/social.py
 
   packages:
     if: github.event_name != 'pull_request'

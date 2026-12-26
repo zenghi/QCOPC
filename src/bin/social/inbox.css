@@ -1,0 +1,32 @@
+:root{color-scheme:dark;font:16px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;background:#090d1d;color:#f5f7ff}
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+body{min-height:100vh;background:radial-gradient(ellipse at 70% 0,#22275870,transparent 58%)}
+main{width:min(960px,94%);margin:auto;padding:28px 0 90px}
+header,.brand,.actions,.top,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+header{margin:0 auto 36px}
+.brand{font-size:21px;letter-spacing:-1px;font-weight:750}
+.brand i{font:700 30px/32px system-ui;text-align:center;height:36px;width:36px;border-radius:10px;background:linear-gradient(130deg,#898aff,#493def)}
+h1{font-size:clamp(24px,4vw,34px);letter-spacing:-.04em}
+h2{font-size:20px}
+button,input,textarea{font:inherit;border-radius:11px;color:inherit;border:1px solid #39476c;background:#161e36;padding:9px 15px}
+button{font-size:14px;min-height:43px;cursor:pointer}
+button:hover{border-color:#99aeff}
+.primary{background:linear-gradient(140deg,#7165fb,#4050ea);border-color:#8880f5;font-weight:600}
+button:disabled{cursor:default;opacity:.5}
+p,label,#status{font-size:14px;color:#b2bed9;margin:14px 0;overflow-wrap:anywhere}
+input,textarea{margin:7px 0 12px;width:100%;background:#080e20;font-size:16px}
+.card,dialog{padding:21px 24px;border-radius:20px;background:linear-gradient(125deg,#151b36,#10162a);border:1px solid #2f3b5c;box-shadow:0 16px 46px #0002}
+.card+.card{margin-top:14px}
+dialog,#login{width:min(100%,530px)}
+#login{margin:8vh auto}
+dialog::backdrop{background:#070b1ccc;backdrop-filter:blur(6px)}
+#login button,#send{width:100%}
+#list{margin:16px 0}
+.card p.body{white-space:pre-wrap;font-size:16px;color:#dae5ff;max-height:19em;overflow:auto}
+.tag{font-size:13px;font-weight:550;color:#82f9d6;background:#183a3b;border-radius:9px;padding:5px 10px}
+#notice:not(:empty){position:fixed;bottom:22px;left:50%;transform:translateX(-50%);width:max-content;max-width:95%;background:#192342;color:#f2f7ff;border:1px solid #526495;padding:12px;border-radius:12px}
+#feedback,.warn{color:#ffca84}
+#feedback:empty{margin:0}
+strong{overflow-wrap:anywhere}
+@media(max-width:540px){main{padding-top:15px}header{margin-bottom:23px}.card,dialog{padding:16px}.actions{gap:7px}button{padding:8px 10px}}

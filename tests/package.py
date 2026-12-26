@@ -32,7 +32,8 @@ def test_native(directory):
         root = Path(tmp) / archive.name.removesuffix(suffix)
         assert not (root / "data").exists()
         assert (root / "README.md").is_file()
-        for name in ["qcopc", "qcopc-worker", "qcopc-x-bridge"]:
+        for name in ["qcopc", "qcopc-worker", "qcopc-x-bridge", "qcopc-social",
+                     "qcopc-hub", "qcopc-updater", "qcopc-shopify"]:
             assert (root / (name + (".exe" if windows else ""))).is_file()
         if windows:
             assert (root / "Start-QCOPC.cmd").is_file()

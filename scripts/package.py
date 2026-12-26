@@ -7,7 +7,8 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BINS = ["qcopc", "qcopc-worker", "qcopc-x-bridge"]
+BINS = ["qcopc", "qcopc-worker", "qcopc-x-bridge", "qcopc-hub", "qcopc-shopify",
+        "qcopc-social", "qcopc-updater"]
 
 
 def package(target, system, arch, dest):
@@ -16,7 +17,9 @@ def package(target, system, arch, dest):
     folder = f"QCOPC-{system}-{arch}"
     output = dest / (folder + (".zip" if windows else ".tar.gz"))
     files = {name: ROOT / name for name in ("README.md", "CONTRACT.md")}
-    for name in ("x.md", "connectors.md", "worker.md", "agents.png", "overview.png", "media.png", "mobile.png"):
+    for name in ("qcopc_node.py", "studio.html"):
+        files["node/" + name] = ROOT / "node" / name
+    for name in ("hub.md", "update.md", "erp.md", "shopify.md", "social.md", "x.md", "connectors.md", "worker.md", "agents.png", "overview.png", "media.png", "mobile.png"):
         files["docs/" + name] = ROOT / "docs" / name
     executables = [name + (".exe" if windows else "") for name in BINS]
     files.update({name: target / name for name in executables})

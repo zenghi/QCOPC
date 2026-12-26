@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090d1d">
+<title>渠道收件箱 · QCOPC</title>
+<link rel="stylesheet" href="/inbox.css">
+<script src="/inbox.js" defer></script>
+</head>
+<body>
+<main>
+<header><span class="brand"><i>»</i> QCOPC</span><button id="logout" hidden>退出</button></header>
+<form id="login" method="post" class="card">
+<h1>渠道收件箱</h1>
+<p>登录后查看 Telegram 与 Mastodon 的互动消息，或保存微信公众号草稿。</p>
+<label>收件箱专用令牌<input type="password" placeholder="QCO_SOCIAL_INBOX_TOKEN" autocomplete="off" required></label>
+<button class="primary">打开收件箱</button>
+</form>
+<section id="panel" hidden>
+<div class="top"><h1>渠道收件箱</h1>
+<div class="actions"><button id="compose" hidden>公众号草稿</button><button id="sync" class="primary">立即同步</button></div></div>
+<div id="status"></div>
+<div id="list"></div>
+<nav><button id="prev">上一页</button><button id="refresh">刷新记录</button><button id="next">下一页</button></nav>
+</section>
+<p id="notice" role="status"></p>
+</main>
+<dialog><form id="write" method="post">
+<div class="top"><h2></h2><button type="button" id="close">取消</button></div>
+<p id="target"></p>
+<label id="subject">文章标题<input maxlength="64" required></label>
+<label>内容<textarea rows="7" required></textarea></label>
+<p id="explain"></p>
+<button class="primary" id="send"></button>
+<p id="feedback" role="alert"></p>
+</form></dialog>
+</body>
+</html>
