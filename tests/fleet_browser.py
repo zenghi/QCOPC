@@ -3,6 +3,7 @@
 Build qcopc, install Playwright/Chromium and run python3 tests/fleet_browser.py.
 Set QCO_TEST_IMAGES to keep screenshots of the desktop and phone layouts.
 """
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
@@ -150,6 +151,48 @@ def run(case, page):
           "node suspension and resumption, desktop and mobile layouts.")
 
 
+def check_tool_recovery(case, page):
+    # The real renderer has stopped. Simulate a video encoder outage with
+    # the same node credential, without requiring FFmpeg on the test machine.
+    case.regs["studio"] = ["poster", "video"]
+    case.call("/goals", fleet.smoke.plan(platforms=["微博"], creative="video"))
+    for _ in range(2):
+        task = case.claim("studio")
+        assert task["capability"] == "video"
+        case.call("/node/finish", {"id": task["id"], "lease": task["lease"], "failed": True}, "studio")
+
+    # A fast phone clock must not appear to end a server-side cooldown early.
+    page.clock.set_fixed_time(datetime.now(timezone.utc) + timedelta(minutes=5))
+    page.goto(case.server + "/#devices")
+    studio = page.locator(".fleetNode").filter(has_text="studio")
+    recover = studio.get_by_role("button", name="恢复竖屏短片")
+    for width in (1440, 390, 320):
+        page.set_viewport_size({"width": width, "height": 850})
+        expect(studio.get_by_text("部分停派", exact=True)).to_be_visible()
+        expect(studio.get_by_text("商品海报", exact=True)).to_be_visible()
+        expect(studio.get_by_text("竖屏短片 · 冷却中", exact=True)).to_be_visible()
+        expect(recover).to_be_visible()
+        assert studio.evaluate("el => el.scrollWidth <= el.clientWidth")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    studio.locator('[data-action="disableNode"]').click()
+    expect(studio.get_by_text("已停用", exact=True)).to_be_visible()
+    expect(recover).to_have_count(0)
+    studio.locator('[data-action="enableNode"]').click()
+    expect(recover).to_be_visible()
+    with page.expect_response(case.server + "/api/fleet/nodes/studio") as response:
+        recover.click()
+    assert response.value.ok
+    assert response.value.request.post_data_json == {"enabled": True, "capability": "video"}
+    expect(studio.get_by_text("可接单", exact=True)).to_be_visible()
+    expect(recover).to_have_count(0)
+    tools = next(n for n in case.call("/state")["fleet"]["nodes"] if n["name"] == "studio")["score"]["tools"]
+    assert tools["poster"]["accepted"] == 1
+    assert tools["video"]["cooldown"] == 0 and tools["video"]["failed"] == 2
+    assert not case.posts and not case.leak
+    print("Tool recovery passed: mixed capability health, machine isolation and mobile recovery.")
+
+
 def main():
     case = fleet.Fleet()
     try:
@@ -157,14 +200,17 @@ def main():
         # Only poster capability is needed here, so FFmpeg is optional.
         case.regs["studio"] = ["poster"]
         case.worker("a")
-        case.worker("studio")
+        studio_worker = case.worker("studio")
         case.wait(lambda s: {"a", "studio"} <= {
             n["name"] for n in s["fleet"]["nodes"] if n["online"]
         })
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
             try:
-                run(case, browser.new_page(viewport={"width": 1440, "height": 950}, locale="zh-CN"))
+                page = browser.new_page(viewport={"width": 1440, "height": 950}, locale="zh-CN")
+                run(case, page)
+                fleet.stop(studio_worker)
+                check_tool_recovery(case, page)
             finally:
                 browser.close()
     finally:

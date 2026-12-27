@@ -59,9 +59,27 @@ pub struct Pool {
     stats: BTreeMap<String, Score>,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct ToolScore {
+    accepted: u64,
+    failed: u64,
+    streak: u8,
+    cooldown: i64,
+    disabled: bool,
+    last_success: i64,
+}
+impl ToolScore {
+    fn restore(&mut self) {
+        self.streak = 0;
+        self.cooldown = 0;
+        self.disabled = false;
+    }
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 struct Score {
     accepted: u64,
     failed: u64,
+    // Aggregate streak is informational only. A nonzero node-wide cooldown
+    // can only come from an older ledger that did not record the failed tool.
     streak: u8,
     cooldown: i64,
     disabled: bool,
@@ -70,8 +88,55 @@ struct Score {
     day: i64,
     #[serde(default)]
     taken: u32,
+    #[serde(default)]
+    tools: BTreeMap<String, ToolScore>,
 }
 impl Score {
+    fn tool(&self, cap: &str) -> ToolScore {
+        self.tools.get(cap).cloned().unwrap_or_else(|| ToolScore {
+            cooldown: self.cooldown,
+            ..ToolScore::default()
+        })
+    }
+    fn snapshot(&self, caps: &[String], t: i64) -> Value {
+        let mut summary = json!(self);
+        // Don't expose removed capabilities. Compute the cooldown flag against
+        // the same clock as the scheduler, even when the device clock differs.
+        let tools = caps
+            .iter()
+            .map(|cap| {
+                let tool = self.tool(cap);
+                let mut view = json!(tool);
+                view["cooling"] = json!(!tool.disabled && tool.cooldown > t);
+                (cap.clone(), view)
+            })
+            .collect();
+        summary["tools"] = Value::Object(tools);
+        summary
+    }
+    fn success(&mut self, cap: &str, t: i64) {
+        self.accepted += 1;
+        self.streak = 0;
+        self.last_success = t;
+        let tool = self.tools.entry(cap.into()).or_default();
+        tool.accepted += 1;
+        tool.last_success = t;
+        tool.restore();
+    }
+    fn fail(&mut self, cap: &str, t: i64) -> bool {
+        self.failed += 1;
+        self.streak = self.streak.saturating_add(1);
+        let tool = self.tools.entry(cap.into()).or_default();
+        tool.failed += 1;
+        tool.streak = tool.streak.saturating_add(1);
+        if tool.streak >= 5 {
+            tool.disabled = true;
+            tool.cooldown = 0;
+        } else if tool.streak >= 2 {
+            tool.cooldown = t + 60;
+        }
+        tool.disabled
+    }
     fn today(&self, t: i64) -> u32 {
         if self.day == t / 86400 {
             self.taken
@@ -305,19 +370,33 @@ impl Fleet {
         let mut delayed = Vec::new();
         let mut next = BTreeMap::new();
         if !l.paused {
-            let available: BTreeSet<&str> = live
-                .iter()
-                .filter(|(name, p)| {
-                    !l.fleet.stats.get(*name).is_some_and(|s| {
-                        s.disabled || s.spent(t, self.grants.get(*name).and_then(|g| g.daily_limit))
-                    }) && (t - p.at <= 18
-                        || l.fleet
-                            .tasks
-                            .iter()
-                            .any(|w| w.running() && &w.node == *name && w.expires > t))
-                })
-                .flat_map(|(_, p)| p.caps.iter().map(String::as_str))
-                .collect();
+            let mut available = BTreeSet::new();
+            for (name, p) in live.iter() {
+                let score = l.fleet.stats.get(name);
+                let limit = self.grants.get(name).and_then(|g| g.daily_limit);
+                if score.is_some_and(|s| s.disabled || s.spent(t, limit)) {
+                    continue;
+                }
+                if t - p.at > 18
+                    && !l
+                        .fleet
+                        .tasks
+                        .iter()
+                        .any(|w| w.running() && w.node == *name && w.expires > t)
+                {
+                    continue;
+                }
+                // A temporary cooldown expires by itself. A tool disabled
+                // until owner intervention must not hold up fallback forever.
+                for cap in &p.caps {
+                    if !score
+                        .and_then(|s| s.tools.get(cap))
+                        .is_some_and(|tool| tool.disabled)
+                    {
+                        available.insert(cap.as_str());
+                    }
+                }
+            }
             for (i, w) in l.fleet.tasks.iter().enumerate() {
                 if w.state == "queued"
                     && !available.contains(w.cap.as_str())
@@ -339,12 +418,16 @@ impl Fleet {
         let t = now();
         let live = self.live.lock().unwrap();
         let missing = self.missing_since.lock().unwrap();
-        let nodes:Vec<_>=self.grants.iter().map(|(n,g)|{
-            let p=live.get(n).cloned().unwrap_or_default();
-            let score=l.fleet.stats.get(n).cloned().unwrap_or_default();
-            let current=l.fleet.tasks.iter().find(|w|w.node==*n&&w.running());
-            json!({"name":n,"last_seen":p.at,"online":t-p.at<=18||current.is_some(),"capabilities":g.caps,"active_caps":p.caps,
-            "today":score.today(t),"daily_limit":g.daily_limit,"score":score,"working":current.map(|w|w.cap.as_str())})
+        let unrated = Score::default();
+        let nodes: Vec<_> = self.grants.iter().map(|(n, g)| {
+            let p = live.get(n).cloned().unwrap_or_default();
+            let score = l.fleet.stats.get(n).unwrap_or(&unrated);
+            let current = l.fleet.tasks.iter().find(|w| w.node == *n && w.running());
+            json!({
+                "name": n, "last_seen": p.at, "online": t - p.at <= 18 || current.is_some(),
+                "capabilities": g.caps, "active_caps": p.caps, "today": score.today(t),
+                "daily_limit": g.daily_limit, "score": score.snapshot(&g.caps, t), "working": current.map(|w| w.cap.as_str())
+            })
         }).collect();
         let tasks: Vec<_> = l
             .fleet
@@ -380,7 +463,7 @@ impl Fleet {
 
     // Rank live and free agents, favor a new executor after failure. A task
     // only goes to a node that both the operator and the tool have authorized.
-    fn pick(&self, l: &Ledger, name: &str) -> Option<usize> {
+    fn pick(&self, l: &Ledger, name: &str, requested: &[String]) -> Option<usize> {
         if l.paused {
             return None;
         }
@@ -396,12 +479,16 @@ impl Fleet {
         if busy.contains(&name.to_owned()) {
             return None;
         }
+        let unrated = Score::default();
         l.fleet
             .tasks
             .iter()
             .enumerate()
             .filter(|(_, w)| {
+                // A newer poll with the same identity may have changed the
+                // live capabilities. Respect this request at both lease checks.
                 w.state == "queued"
+                    && requested.contains(&w.cap)
                     && l.fleet.ready(w)
                     && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
             })
@@ -410,9 +497,11 @@ impl Fleet {
                     .iter()
                     .filter(|(n, p)| !busy.contains(n) && t - p.at <= 8 && p.caps.contains(&w.cap))
                     .filter_map(|(n, _)| {
-                        let score = l.fleet.stats.get(n).cloned().unwrap_or_default();
+                        let score = l.fleet.stats.get(n).unwrap_or(&unrated);
+                        let tool = score.tool(&w.cap);
                         if score.disabled
-                            || score.cooldown > t
+                            || tool.disabled
+                            || tool.cooldown > t
                             || score.spent(t, self.grants[n].daily_limit)
                         {
                             return None;
@@ -421,11 +510,11 @@ impl Fleet {
                         // Success count alone must not starve a fresh worker.
                         // Penalize observed failures, then spread equally reliable
                         // work across the day's least-used eligible machines.
-                        let failure_rate = score.failed * 100 / (score.accepted + score.failed + 3);
+                        let failure_rate = tool.failed * 100 / (tool.accepted + tool.failed + 3);
                         Some((
                             (
                                 prior_fail,
-                                score.streak,
+                                tool.streak,
                                 failure_rate,
                                 score.today(t),
                                 // Break equivalent bids in favor of the caller.
@@ -468,14 +557,17 @@ impl Engine {
             n.to_string(),
             Presence {
                 at: now(),
-                caps: c.capabilities,
+                caps: c.capabilities.clone(),
             },
         );
-        if !self.store.read(|l| self.fleet.pick(l, n).is_some()) {
+        if !self
+            .store
+            .read(|l| self.fleet.pick(l, n, &c.capabilities).is_some())
+        {
             return Ok(json!({"task":null}));
         }
         self.store.change(|l| {
-            let Some(i)=self.fleet.pick(l,n) else { return Ok(json!({"task":null})) };
+            let Some(i)=self.fleet.pick(l,n,&c.capabilities) else { return Ok(json!({"task":null})) };
             let w=&l.fleet.tasks[i];
             let g=l.goals.iter().find(|g|g.id==w.goal).ok_or("找不到目标")?;
             let p=&g.plan;
@@ -609,10 +701,11 @@ impl Engine {
                 return Ok(());
             }
             l.fleet.tasks[i].transition("done", "已通过节点交付检查");
-            let stats = l.fleet.stats.entry(n.into()).or_default();
-            stats.accepted += 1;
-            stats.streak = 0;
-            stats.last_success = now();
+            l.fleet
+                .stats
+                .entry(n.into())
+                .or_default()
+                .success(&w.cap, now());
             l.log(&w.goal, format!("{n} · {} 已交付", label(&w.cap)), "ok");
             Ok(())
         })
@@ -631,15 +724,7 @@ fn label(cap: &str) -> &str {
 fn failure(l: &mut Ledger, i: usize, why: &str) {
     let w = &mut l.fleet.tasks[i];
     let stats = l.fleet.stats.entry(w.node.clone()).or_default();
-    stats.failed += 1;
-    stats.streak = stats.streak.saturating_add(1);
-    if stats.streak >= 5 {
-        stats.disabled = true;
-    }
-    let retired = stats.disabled;
-    if stats.streak >= 2 {
-        stats.cooldown = now() + 60;
-    }
+    let retired = stats.fail(&w.cap, now());
     if w.attempts < MAX_TRIES {
         w.transition("queued", "未通过，已重新分派")
     } else if w.cap == "copy" {
@@ -649,11 +734,18 @@ fn failure(l: &mut Ledger, i: usize, why: &str) {
     }
     let gid = w.goal.clone();
     let suffix = if retired {
-        " · 连续失败 5 次，已停用该节点"
+        " · 连续失败 5 次，已停用该工具"
+    } else if stats.tools[&w.cap].streak >= 2 {
+        " · 该工具暂停派工 60 秒"
     } else {
         ""
     };
-    let note = format!("{} · {why} · {}{suffix}", w.node, w.detail);
+    let note = format!(
+        "{} · {} · {why} · {}{suffix}",
+        w.node,
+        label(&w.cap),
+        w.detail
+    );
     l.log(&gid, note, "warn");
 }
 
@@ -678,9 +770,10 @@ async fn finish(
     response(e.node_complete(&name, c).map(|_| json!({"ok":true})))
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetEnabled {
-    enabled: bool,
+#[serde(untagged, deny_unknown_fields)]
+enum SetEnabled {
+    Node { enabled: bool },
+    Tool { enabled: bool, capability: String },
 }
 async fn control(
     State(e): State<Engine>,
@@ -690,16 +783,35 @@ async fn control(
     response(
         e.store
             .change(|l| {
-                if !e.fleet.grants.contains_key(&n) {
-                    return Err("未注册节点".into());
-                }
+                let grant = e.fleet.grants.get(&n).ok_or("未注册节点")?;
                 let score = l.fleet.stats.entry(n.clone()).or_default();
-                score.disabled = !c.enabled;
-                if c.enabled {
-                    score.cooldown = 0;
-                    score.streak = 0
-                }
-                if !c.enabled {
+                let enabled = match c {
+                    SetEnabled::Tool {
+                        enabled,
+                        capability,
+                    } => {
+                        if !enabled || !grant.caps.contains(&capability) {
+                            return Err("只能恢复该设备已注册的工具".into());
+                        }
+                        if score.disabled {
+                            return Err("请先启用设备".into());
+                        }
+                        let current = score.tool(&capability);
+                        if !current.disabled && current.cooldown <= now() {
+                            return Ok(());
+                        }
+                        score.tools.entry(capability.clone()).or_default().restore();
+                        l.log(
+                            "",
+                            format!("{n} · {} 已恢复派工", label(&capability)),
+                            "info",
+                        );
+                        return Ok(());
+                    }
+                    SetEnabled::Node { enabled } => enabled,
+                };
+                score.disabled = !enabled;
+                if !enabled {
                     for w in l
                         .fleet
                         .tasks
@@ -712,7 +824,7 @@ async fn control(
                 }
                 l.log(
                     "",
-                    format!("节点 {n} 已{}", if c.enabled { "启用" } else { "停用" }),
+                    format!("节点 {n} 已{}", if enabled { "启用" } else { "停用" }),
                     "info",
                 );
                 Ok(())
@@ -773,6 +885,122 @@ pub fn routes() -> Router<Engine> {
 mod tests {
     use super::*;
     #[test]
+    fn old_node_limits_survive_upgrade_without_guessing_which_tool_failed() {
+        let mut score: Score = serde_json::from_value(json!({
+            "accepted":7,"failed":2,"streak":2,"cooldown":90,"disabled":true,
+            "last_success":10,"day":0,"taken":9
+        }))
+        .unwrap();
+        assert!(score.disabled && score.spent(65, Some(9)));
+        let caps = vec!["copy".into(), "poster".into()];
+        let view = score.snapshot(&caps, 89);
+        assert_eq!(view["tools"]["copy"]["cooling"], true);
+        assert_eq!(view["tools"]["poster"]["cooling"], true);
+        assert_eq!(view["tools"]["copy"]["failed"], 0);
+        assert_eq!(view["tools"]["poster"]["streak"], 0);
+        assert_eq!(score.snapshot(&caps, 90)["tools"]["copy"]["cooling"], false);
+        score.tools.entry("copy".into()).or_default().restore();
+        let view = score.snapshot(&caps, 89);
+        assert_eq!(view["tools"]["copy"]["cooling"], false);
+        assert_eq!(view["tools"]["poster"]["cooling"], true);
+        assert!(score.disabled);
+        score.success("video", 91);
+        assert!(score.snapshot(&caps, 91)["tools"].get("video").is_none());
+        assert_eq!(score.accepted, 8);
+    }
+
+    #[test]
+    fn claims_and_reliability_are_scoped_to_the_requested_tool() {
+        let mut pool = Fleet::default();
+        let mut ledger = Ledger::default();
+        let plan =
+            serde_json::from_value(json!({"title":"新品","product":"手表","price_cents":900,
+            "cost_cents":200,"margin_pct":10,"stock":50,"platforms":["微博"],
+            "node_copy":true,"creative":"poster","request_id":"example"}))
+            .unwrap();
+        ledger.create(plan, "", &[], "").unwrap();
+        let t = now();
+        let copy = vec!["copy".into()];
+        let poster = vec!["poster".into()];
+        let both = vec!["poster".into(), "copy".into()];
+        for n in ["a", "b"] {
+            pool.grants.insert(
+                n.into(),
+                Grant {
+                    token: id(),
+                    caps: both.clone(),
+                    daily_limit: None,
+                },
+            );
+        }
+        let presence = |caps| Presence { at: t, caps };
+        pool.live
+            .lock()
+            .unwrap()
+            .insert("a".into(), presence(poster.clone()));
+        // This copy-only poll must not receive a photo if a newer poll with
+        // the same key registered an entirely different tool meanwhile.
+        assert_eq!(pool.pick(&ledger, "a", &copy), None);
+        assert_eq!(pool.pick(&ledger, "a", &poster), Some(0));
+        pool.live
+            .lock()
+            .unwrap()
+            .insert("a".into(), presence(both.clone()));
+        pool.live
+            .lock()
+            .unwrap()
+            .insert("b".into(), presence(both.clone()));
+        let a = ledger.fleet.stats.entry("a".into()).or_default();
+        a.fail("copy", t);
+        a.success("poster", t);
+        // A is impaired only for copy, B is impaired only for poster.
+        ledger
+            .fleet
+            .stats
+            .entry("b".into())
+            .or_default()
+            .fail("poster", t);
+        assert_eq!(pool.pick(&ledger, "a", &copy), None);
+        assert_eq!(pool.pick(&ledger, "b", &poster), None);
+        assert_eq!(pool.pick(&ledger, "a", &both), Some(0));
+        assert_eq!(pool.pick(&ledger, "b", &both), Some(1));
+        ledger.fleet.tasks[0].node = "a".into();
+        ledger.fleet.tasks[0].transition("running", "制作中");
+        assert_eq!(pool.pick(&ledger, "a", &both), None);
+    }
+
+    #[test]
+    fn quarantined_tool_does_not_hold_up_fallback_on_a_healthy_machine() {
+        let pool = Fleet::default();
+        let mut ledger = Ledger::default();
+        let plan =
+            serde_json::from_value(json!({"title":"新品","product":"手表","price_cents":900,
+            "cost_cents":200,"margin_pct":10,"stock":50,"platforms":["微博"],
+            "node_copy":true,"creative":"poster","request_id":"example"}))
+            .unwrap();
+        ledger.create(plan, "", &[], "").unwrap();
+        let t = now();
+        let score = ledger.fleet.stats.entry("a".into()).or_default();
+        for i in 0..5 {
+            score.fail("copy", t - 300 + i * 60);
+            score.success("poster", t - 300 + i * 60);
+        }
+        assert!(score.tool("copy").disabled);
+        assert_eq!(score.tool("poster").accepted, 5);
+        for delta in [0, 180] {
+            pool.live.lock().unwrap().insert(
+                "a".into(),
+                Presence {
+                    caps: vec!["poster".into(), "copy".into()],
+                    at: t + delta,
+                },
+            );
+            let expected = if delta == 0 { vec![] } else { vec![1] };
+            assert_eq!(pool.stalled(&ledger, t + delta), expected);
+        }
+    }
+
+    #[test]
     fn quarantine_repeated_failures_and_reset_quota_at_midnight() {
         let mut ledger = Ledger::default();
         for _ in 0..5 {
@@ -783,7 +1011,9 @@ mod tests {
             failure(&mut ledger, i, "error");
         }
         let score = ledger.fleet.stats.get_mut("test").unwrap();
-        assert!(score.disabled);
+        assert!(!score.disabled);
+        assert!(score.tools["copy"].disabled);
+        assert!(!score.tool("video").disabled);
         score.charge(86399);
         assert!(score.spent(86399, Some(1)));
         assert!(!score.spent(86400, Some(1)));

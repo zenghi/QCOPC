@@ -34,12 +34,16 @@
 | `POST /api/emergency-pause` | 老板发送 `{}` 仅暂停主机派工，返回 `{"paused":true}`。企业网关允许有效身份在订阅失效时急停，不返回快照 |
 | `POST /api/fleet/upload` | 老板提交 `{"data_base64":"…"}`，PNG 最大 2 MiB，返回 `{"id":"…"}` 用于商品原图 |
 | `POST /api/goals` | 可传 `node_copy` 布尔值，与 `use_models` 互斥。可选 `creative` 为 `poster`、`video`、`ai_poster`、`ai_video` 或空字符串。非 AI 背景可配 `source_id`。使用节点必须带唯一 `request_id` |
-| `POST /api/node/claim` | 设备专属令牌，传 `{"capabilities":["poster"]}`，返回 `{"task":null}` 或任务，执行权 180 秒 |
+| `POST /api/node/claim` | 设备专属令牌，传 `{"capabilities":["poster"]}`，返回 `{"task":null}` 或任务，执行权 180 秒。派工同时核对设备授权、本次申请与当前在线能力 |
 | `POST /api/node/finish` | 同一节点提交 `id`、`lease`，另附 `draft`、`data_base64` 或 `failed:true`。返回 `{"ok":true}` 表示已收件，质检状态另查快照 |
-| `POST /api/fleet/nodes/{name}` | 老板发送 `{"enabled":false}` 撤销正在执行的任务并停用该设备，传 true 恢复 |
+| `POST /api/fleet/nodes/{name}` | 老板发送 `{"enabled":false}` 撤销该设备当前执行权并停用整机，传 true 启用整机。发送 `{"enabled":true,"capability":"copy"}` 仅恢复该设备的文案工具 |
 | `POST /api/fleet/retry/{id}` | 老板发送 `{}` 重新制作受阻素材，原有实发授权仍有效 |
 | `GET /api/fleet/assets/{id}` | 老板按制作任务 ID 读取已校验的成品，返回 PNG 或 MP4 文件 |
 | `GET /api/inbox`、`GET /api/inbox/page/{n}` | 老板查看消息，页号从 0 起。同步用 `POST /api/inbox/sync` 发送 `{}`，回复用 `POST /api/inbox/{id}/reply` 发送 `{"text":"…"}` |
 | `GET /api/inbox/permit` | 本机社交桥使用独立收件箱令牌查询主机自动回复许可，返回 `{"enabled":true}` 或 `{"enabled":false}`。企业前端网关不转发此端点 |
+
+`fleet.nodes[].score` 保留节点累计验收数、失败数及整机停用标志 `disabled`。设备的所有工具共用 `today` 和 `daily_limit`。使用 `score.tools[能力名]` 查看单项 `accepted`、`failed`、`streak`、`last_success`、`cooldown`、`cooling` 和 `disabled`。以主机计算的 `cooling` 判断是否仍在冷却，`cooldown` 为截止时间戳。旧版的整机连败和冷却字段仅供兼容。
+
+单项恢复只接受已注册的能力名和 `enabled:true`。整机停用时须先启用设备。恢复会清除该项冷却、自动停用和当前连败次数，保留累计记录和当日用量。重复恢复正常工具不改变计数，恢复操作不会重开已经回退或受阻的任务。
 
 发布前展示 `publish_scopes` 并原样回传当前 `publish_target`，账号、接口和授权范围参与绑定。参见[发布桥](docs/connectors.md)、[多机调度](docs/fleet.md)、[收件箱](docs/social.md)、[ERP 接口](docs/erp.md)和[订阅网关](docs/hub.md)。

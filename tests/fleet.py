@@ -179,7 +179,84 @@ class Fleet(unittest.TestCase):
         state=self.wait(lambda s:s["jobs"][-1]["status"]=="ready")
         self.assertEqual(state["fleet"]["tasks"][0]["state"],"fallback")
         self.assertIn("本地模板",state["jobs"][-1]["model"])
-        self.assertGreater(next(n for n in state["fleet"]["nodes"] if n["name"]=="b")["score"]["cooldown"],time.time())
+        score = next(n for n in state["fleet"]["nodes"] if n["name"] == "b")["score"]
+        self.assertGreater(score["tools"]["copy"]["cooldown"], time.time())
+
+    def test_tool_cooldown_survives_restart_and_preserves_shared_budget(self):
+        stop(self.srv)
+        self.regs["a"] = ["copy", "poster"]
+        self.limits = {"a": 4}
+        self.start()
+
+        def node():
+            return next(n for n in self.call('/state')['fleet']['nodes'] if n['name'] == 'a')
+
+        self.call('/goals', smoke.plan(node_copy=True, platforms=['微博']))
+        for _ in range(2):
+            copy = self.claim('a')
+            self.assertEqual(copy['capability'], 'copy')
+            self.call('/node/finish', dict(id=copy['id'], lease=copy['lease'], failed=True), 'a')
+        self.assertIsNone(self.claim('a'))
+        self.call('/goals', smoke.plan(creative='poster', platforms=['微博']))
+        stop(self.srv)
+        self.start()
+
+        # The same machine must render while its text service is cooling down.
+        poster = self.claim('a')
+        self.assertIsNotNone(poster, 'copy cooldown blocked a healthy poster tool')
+        self.assertEqual(poster['capability'], 'poster')
+        raw = base64.b64encode(png()).decode()
+        self.call('/node/finish', dict(id=poster['id'], lease=poster['lease'], data_base64=raw), 'a')
+        self.assertIsNone(self.claim('a'))
+        score = node()['score']
+        self.assertFalse(score['disabled'])
+        tools = score['tools']
+        self.assertEqual(tools['poster']['accepted'], 1)
+        self.assertEqual((tools['copy']['streak'], tools['copy']['failed']), (2, 2))
+        self.assertGreater(tools['copy']['cooldown'], time.time())
+
+        # A node cannot lift its own suspension. The owner's machine-wide
+        # power switch cannot silently clear the tool's failure history.
+        wake = dict(enabled=True, capability='copy')
+        self.call('/fleet/nodes/a', wake, 'a', 401)
+        self.call('/fleet/nodes/a', dict(enabled=True, capability='video'), status=400)
+        self.call('/fleet/nodes/a', dict(enabled=False))
+        self.call('/fleet/nodes/a', wake, status=400)
+        self.assertTrue(node()['score']['disabled'])
+        self.call('/fleet/nodes/a', dict(enabled=True))
+        self.assertEqual(node()['score']['tools'], tools)
+        self.assertIsNone(self.claim('a'))
+        self.call('/fleet/nodes/a', wake)
+        recovered = node()['score']['tools']
+        self.assertEqual(recovered['poster'], tools['poster'])
+        self.assertEqual(recovered['copy']['failed'], 2)
+        self.assertEqual((recovered['copy']['streak'], recovered['copy']['cooldown']), (0, 0))
+        retry = self.claim('a')
+        self.assertEqual(retry['id'], copy['id'])
+        self.call('/node/finish', dict(id=retry['id'], lease=retry['lease'], draft=retry['draft']), 'a')
+
+        # Both tools and the failed attempts count against one machine-wide cap.
+        self.assertEqual(node()['today'], 4)
+        self.call('/goals', smoke.plan(creative='poster', platforms=['微博']))
+        self.assertIsNone(self.claim('a'))
+        self.assertEqual(self.claim('studio')['capability'], 'poster')
+
+    def test_manual_node_stop_blocks_every_tool(self):
+        stop(self.srv)
+        self.regs["a"] = ["copy", "poster"]
+        self.start()
+        self.call('/goals', smoke.plan(node_copy=True, creative='poster', platforms=['微博']))
+        task = self.claim('a')
+        self.call('/fleet/nodes/a', dict(enabled=False))
+        self.call('/node/finish', dict(id=task['id'], lease=task['lease'], failed=True), 'a', 400)
+        stop(self.srv)
+        self.start()
+        for cap in self.regs['a']:
+            self.assertIsNone(self.call('/node/claim', dict(capabilities=[cap]), 'a')['task'])
+        self.call('/fleet/nodes/a', dict(enabled=True))
+        replacement = self.claim('a')
+        self.assertEqual(replacement['id'], task['id'])
+        self.assertNotEqual(replacement['lease'], task['lease'])
 
     def test_successful_worker_does_not_starve_equally_reliable_peers(self):
         self.call('/pause', {'paused':True})

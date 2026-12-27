@@ -58,23 +58,51 @@ function productionPanel(g){
   const rows=snapshot.fleet.tasks.filter(w=>w.goal===g.id);
   return rows.length?section('制作进度','computer',productionRows(rows),btn('page','设备与云 '+icon('right',16),'subbtn','','devices')):'';
 }
+function fleetTools(n){
+  const tags=[],issues=[];
+  let available=false;
+  const now=Date.now()/1000;
+  for(const key of n.capabilities){
+    const tool=n.score.tools?.[key],label=fleetLabels[key];
+    const cooling=tool?.cooling??(tool?.cooldown>now);
+    const status=tool?.disabled?'自动停用':cooling?'冷却中':'';
+    if(!status){
+      const active=n.active_caps.includes(key)&&n.online&&!n.score.disabled;
+      available||=active;
+      tags.push(stamp(label,active?'blue':'quiet'));
+      continue;
+    }
+    const restore=n.score.disabled?'':btn('enableTool','恢复','subbtn','play',n.name,
+      'data-capability="'+esc(key)+'" aria-label="恢复'+esc(label)+'"');
+    const detail=tool.streak?'连续失败 '+fmt(tool.streak)+' 次':'沿用升级前的冷却';
+    issues.push('<div class="fleetIssue split"><div><b>'+esc(label)+' · '+status+
+      '</b><small>'+detail+'</small></div>'+restore+'</div>');
+  }
+  let mode;
+  if(n.score.disabled)mode=stamp('已停用');
+  else if(!n.online)mode=stamp('离线');
+  else if(n.working)mode=stamp('正在制作','blue');
+  else if(n.daily_limit&&n.today>=n.daily_limit)mode=stamp('今日额度用尽','amber');
+  else if(!available)mode=stamp('暂无可用工具','amber');
+  else if(issues.length)mode=stamp('部分停派','amber');
+  else mode=stamp('可接单','mint');
+  return {mode,rows:tags.join('')+issues.join('')};
+}
 function fleetPanel(){
   const fleet=snapshot.fleet;
   if(!fleet.nodes.length&&!fleet.tasks.length)return section('多机制作','agent','<p class="hint">在主机配置 QCO_NODES 后，可以把文案、配图、海报和短视频交给不同电脑自动完成。安装方法见运行包 docs/fleet.md。</p>');
   const nodes=fleet.nodes.map(n=>{
     const s=n.score;
-    const suspended=s.cooldown>Date.now()/1000,off=s.disabled||suspended;
-    const capped=n.daily_limit&&n.today>=n.daily_limit;
-    const mode=s.disabled?stamp('已停用'):suspended?stamp('暂时停派','amber'):!n.online?stamp('离线'):n.working?stamp('正在制作','blue'):capped?stamp('今日额度用尽','amber'):stamp('可接单','mint');
+    const {mode,rows}=fleetTools(n);
     return '<article class="fleetNode"><div class="split"><b>'+esc(n.name)+'</b>'+mode+'</div>'+
-      '<div class="fleetTags">'+n.capabilities.map(k=>stamp(fleetLabels[k],n.active_caps.includes(k)&&n.online?'blue':'quiet')).join('')+'</div>'+
+      '<div class="fleetTags">'+rows+'</div>'+
       '<div class="fleetPerf"><div>已验收<strong>'+fmt(s.accepted)+'</strong></div><div>失败或中断<strong>'+fmt(s.failed)+'</strong></div></div>'+
       (n.daily_limit?'<p class="hint">今日已派 '+fmt(n.today)+' / '+fmt(n.daily_limit)+' 次 · UTC</p>':'')+
       '<div class="split"><small>'+esc(n.working?fleetLabels[n.working]+' 进行中':n.last_seen?'最近在线 '+clock(n.last_seen,false):'等待连接')+'</small>'+
-      btn(off?'enableNode':'disableNode',off?'启用':'停用','subbtn',off?'play':'pause',n.name)+'</div></article>';
+      btn(s.disabled?'enableNode':'disableNode',s.disabled?'启用整机':'停用整机','subbtn',s.disabled?'play':'pause',n.name)+'</div></article>';
   }).join('');
   const tasks=fleet.tasks.slice().sort((a,b)=>Number(fleetException(b))-Number(fleetException(a))||Number(fleetClosed(a))-Number(fleetClosed(b))||b.updated_at-a.updated_at);
-  return section('制作节点','agent','<div class="fleetNodes">'+nodes+'</div><p class="hint">根据工具、在线状态和验收记录派工。连续失败两次暂停 60 秒，连续失败五次自动停用。停用会撤销当前执行权。</p>',stamp(fleet.nodes.filter(n=>n.online).length+' 台在线','mint'))+
+  return section('制作节点','agent','<div class="fleetNodes">'+nodes+'</div><p class="hint">同一工具连续失败两次后冷却 60 秒，连续失败五次自动停用，其他工具继续接单。各工具共用整机额度。停用整机会撤销当前执行权。</p>',stamp(fleet.nodes.filter(n=>n.online).length+' 台在线','mint'))+
     (tasks.length?section('制作任务','graph',productionRows(tasks.slice(0,30)),stamp('最近及异常 · '+Math.min(tasks.length,30)+' 项')):'');
 }
 async function viewAsset(id){
@@ -101,6 +129,10 @@ document.addEventListener('click',event=>{
     const task=snapshot.fleet.tasks.find(t=>t.id===id);
     if(snapshot.goals.find(g=>g.id===task?.goal)?.auto_publish&&!confirm('重新制作可能产生费用，完成后将按原授权自动发布。是否继续？'))return;
     act('fleet/retry/'+idPath(id),{},'制作任务已重新排队');
+  }
+  if(action==='enableTool'){
+    const {capability}=el.dataset;
+    act('fleet/nodes/'+idPath(id),{enabled:true,capability},fleetLabels[capability]+' 已恢复');
   }
   if(['enableNode','disableNode'].includes(action)){
     if(action==='disableNode'&&!confirm('停用 '+id+' 并撤销当前制作任务？已经发给工具的请求可能仍会计费。'))return;
