@@ -3,15 +3,45 @@ const fleetLabels={copy:'AI 文案',illustrate:'AI 配图',poster:'商品海报'
 const fleetTitle=t=>fleetLabels[t.cap]||t.cap;
 const fleetException=t=>t.state==='blocked'||t.waiting;
 const fleetClosed=t=>t.state==='done'||t.state==='fallback';
+const mediaChannels=channels=>channels.every(p=>['Telegram','Mastodon'].includes(p));
+// Use only capabilities the host considers usable. A busy machine can still
+// take queued work after it finishes. The coordinator always picks the node.
+function smartTools(form){
+  const active=new Set();
+  for(const n of snapshot.fleet.nodes){
+    if(!n.online||n.score.disabled||(n.daily_limit&&n.today>=n.daily_limit))continue;
+    for(const cap of n.active_caps){
+      const tool=n.score.tools?.[cap];
+      if(!tool?.disabled&&!tool?.cooling)active.add(cap);
+    }
+  }
+  const {node_copy,creative,use_models,auto_publish}=form.elements;
+  const copy=node_copy&&active.has('copy');
+  if(node_copy)node_copy.checked=!!copy;
+  if(copy&&use_models)use_models.checked=false;
+  const channels=new FormData(form).getAll('platforms');
+  const mediaAllowed=!auto_publish?.checked||mediaChannels(channels);
+  if(creative){
+    creative.value=mediaAllowed?['poster','video'].find(cap=>active.has(cap)&&
+      Array.from(creative.options).some(o=>o.value===cap))||'':'';
+    creative.dispatchEvent(new Event('change',{bubbles:true}));
+    if(creative.value&&!form.elements.source?.files.length)creative.dataset.matched='1';
+  }
+  const status=form.querySelector('.fleetMatch');
+  if(status)status.textContent=[copy?'节点 AI 文案':use_models?.checked?'主机模型':'主机模板',
+    creative?.value?fleetLabels[creative.value]:mediaAllowed?'仅文案':'所选实发渠道仅支持文案'].join(' · ');
+}
 function fleetChoices(){
   const caps=new Set(snapshot.fleet.nodes.flatMap(n=>n.capabilities));
   const available=['poster','video'].filter(k=>caps.has(k));
-  if(!caps.size)return '';
+  if(!caps.has('copy')&&!available.length)return '';
   const formats=available.flatMap(c=>{
     const label=fleetLabels[c];
     return '<option value="'+c+'">'+label+' · 商品图或排版</option>'+(caps.has('illustrate')?'<option value="ai_'+c+'">'+label+' · AI 背景</option>':'');
   }).join('');
   return '<fieldset class="fleetOptions"><legend>多机协作</legend>'+
+    '<div class="split fleetSuggest">'+btn('smartTools','匹配在线工具','subbtn','power')+
+    '<small class="fleetMatch" role="status"></small></div>'+
     (caps.has('copy')?'<label class="check"><input type="checkbox" name="node_copy">交给节点上的 AI 撰写文案</label>':'')+
     (available.length?'<label class="field">自动制作素材<select name="creative"><option value="">仅文案</option>'+formats+'</select></label><label class="field fleetUpload" hidden>添加商品实拍（选填）<input type="file" accept="image/png,image/jpeg,image/webp" name="source"></label>':'')+
     '<p class="hint">按能力自动选机。节点可收到公开商品资料和选用的图片。外部 AI 可能计费。带素材实发仅支持 Telegram 和 Mastodon。</p></fieldset>';
@@ -20,7 +50,22 @@ document.addEventListener('change',event=>{
   const form=event.target.form;
   if(form?.id!=='create')return;
   const input=event.target;
+  if(['creative','node_copy','use_models','platforms','auto_publish'].includes(input.name)){
+    const status=form.querySelector('.fleetMatch');
+    if(status)status.textContent='';
+  }
   if(input.name==='source')delete input.dataset.key;
+  const {creative,auto_publish}=form.elements;
+  if(creative&&['creative','source'].includes(input.name))delete creative.dataset.matched;
+  // Only drop automatically selected media. A manual selection or attached
+  // product photo still needs an explicit choice from the owner.
+  if(['auto_publish','platforms'].includes(input.name)&&creative?.dataset.matched&&
+      auto_publish?.checked&&!mediaChannels(new FormData(form).getAll('platforms'))){
+    creative.value='';
+    creative.dispatchEvent(new Event('change',{bubbles:true}));
+    form.querySelector('.fleetMatch').textContent='所选实发渠道仅支持文案';
+    if(form.querySelector('.campaignReview'))showCampaignReview(form);
+  }
   if(input.name==='creative'){
     const box=form.querySelector('.fleetUpload');
     if(box)box.hidden=!['poster','video'].includes(input.value);
@@ -58,25 +103,99 @@ function productionPanel(g){
   const rows=snapshot.fleet.tasks.filter(w=>w.goal===g.id);
   return rows.length?section('制作进度','computer',productionRows(rows),btn('page','设备与云 '+icon('right',16),'subbtn','','devices')):'';
 }
+function inviteNode(){
+  if(!snapshot.fleet.pairing)return;
+  const local=/^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname);
+  const secure=location.protocol==='https:'||local;
+  // Users often issue several codes before visiting each computer. A fresh
+  // name avoids invalidating a still-outstanding invite for the same name.
+  const suggested='电脑-'+uid().slice(0,6).toUpperCase();
+  const options=Object.entries(fleetLabels).map(([cap,label])=>
+    '<label><input type="checkbox" name="capabilities" value="'+cap+'" checked>'+label+'</label>').join('');
+  openSheet('接入电脑',`<form id="inviteNode" autocomplete="off">
+    <p>每台电脑使用独立接入码。连接后自动检测获准使用的工具和模型。</p>
+    ${local?'<p class="warning">当前地址只能连接本机。接入其他电脑时，请先用它能访问的 HTTPS 地址打开工作台。</p>':''}
+    ${!secure?'<p class="warning">当前连接未加密，请改用 HTTPS 地址生成接入码。</p>':''}
+    <div class="formgrid">
+      ${field('name','设备名称',suggested,'maxlength="40" required')}
+      ${field('daily_limit','每日派工上限','','type="number" inputmode="numeric" min="1" max="4294967295" placeholder="不限"')}
+    </div>
+    <fieldset class="fleetGrants"><legend>允许这台电脑使用</legend>
+      <div class="platforms">${options}</div>
+    </fieldset>
+    <p class="hint">只接入受信任的电脑。它可能收到公开商品资料和选用的图片。外部 AI 可能计费。同名新码会让旧码失效。</p>
+    <button class="btn primary block" type="submit" ${secure?'':'disabled'}>${icon('shield',18)}生成一次性接入码</button>
+  </form>`);
+}
+async function generateInvite(form){
+  const data=new FormData(form), name=data.get('name').trim(), capabilities=data.getAll('capabilities');
+  if(!name||!capabilities.length)return warn('请填写设备名称并选择至少一项能力。');
+  if(offline)return warn('请在恢复连接后再接入电脑。');
+  const button=form.querySelector('[type=submit]');
+  if(button.disabled)return;
+  button.disabled=true;
+  const epoch=requestEpoch;
+  try{
+    const invite=await request('fleet/invite',{name,capabilities,daily_limit:Number(data.get('daily_limit'))||null});
+    if(!form.isConnected||!sheet.open||requestEpoch!==epoch)return;
+    // The secret only lives in this dialog until copied, paired or dismissed.
+    // Never navigate to the invitation string or write it to browser storage.
+    openSheet('连接 '+name,`<div class="fleetPass">
+      <div class="split"><b>一次性接入码</b>${stamp('10 分钟内有效','amber')}</div>
+      <p>仅交给这台电脑。使用后请清空剪贴板。</p>
+      <textarea id="fleetCode" rows="4" aria-label="一次性接入码" readonly autocomplete="off" spellcheck="false"></textarea>
+      ${btn('copyInvite','复制完整接入码','btn primary block','copy')}
+      <ol><li>在新电脑解压运行包，准备好 Python 3.10 或更新版本。</li>
+      <li>Windows 双击 <code>Start-Node.cmd</code>，macOS 双击 <code>Start-Node.command</code>。也可在运行包目录执行 <code>python3 node/qcopc_node.py --join</code>。</li>
+      <li>按提示粘贴接入码并回车。输入时字符不显示，接入后保持程序运行。</li></ol>
+      ${btn('close','返回设备列表','btn block')}
+    </div>`);
+    const code=sheet.querySelector('#fleetCode');
+    code.value=location.origin+'#'+invite.code;
+    code.dataset.device=name;
+    const timer=setTimeout(()=>{
+      if(code.isConnected){sheet.close();notify('接入码已过期，请重新生成。')}
+    },600000);
+    sheet.addEventListener('close',()=>{
+      clearTimeout(timer);
+      code.value='';
+      if(code.isConnected)sheet.replaceChildren();
+    },{once:true});
+  }catch(error){
+    if(form.isConnected&&sheet.open)warn(error.message);
+  }finally{button.disabled=false}
+}
+function checkInvitation(){
+  const code=sheet.querySelector('#fleetCode');
+  if(code&&snapshot.fleet.nodes.some(n=>n.paired&&n.name===code.dataset.device)){
+    sheet.close();
+    notify(code.dataset.device+' 已接入');
+  }
+}
 function fleetTools(n){
   const tags=[],issues=[];
   let available=false;
   const now=Date.now()/1000;
   for(const key of n.capabilities){
     const tool=n.score.tools?.[key],label=fleetLabels[key];
+    const model=n.tools?.[key];
     const cooling=tool?.cooling??(tool?.cooldown>now);
     const status=tool?.disabled?'自动停用':cooling?'冷却中':'';
     if(!status){
       const active=n.active_caps.includes(key)&&n.online&&!n.score.disabled;
       available||=active;
-      tags.push(stamp(label,active?'blue':'quiet'));
+      const tag=stamp(label,active?'blue':'quiet');
+      tags.push(model?'<div class="fleetModel">'+tag+esc(model)+'</div>':tag);
       continue;
     }
     const restore=n.score.disabled?'':btn('enableTool','恢复','subbtn','play',n.name,
       'data-capability="'+esc(key)+'" aria-label="恢复'+esc(label)+'"');
     const detail=tool.streak?'连续失败 '+fmt(tool.streak)+' 次':'沿用升级前的冷却';
     issues.push('<div class="fleetIssue split"><div><b>'+esc(label)+' · '+status+
-      '</b><small>'+detail+'</small></div>'+restore+'</div>');
+      '</b><small>'+detail+'</small>'+(model?'<small>'+esc(model)+'</small>':'')+'</div>'+restore+'</div>');
+  }
+  if(n.standby_models?.length){
+    tags.push('<div class="fleetModel"><small>备用文案模型 · '+n.standby_models.map(esc).join('、')+'</small></div>');
   }
   let mode;
   if(n.score.disabled)mode=stamp('已停用');
@@ -90,7 +209,10 @@ function fleetTools(n){
 }
 function fleetPanel(){
   const fleet=snapshot.fleet;
-  if(!fleet.nodes.length&&!fleet.tasks.length)return section('多机制作','agent','<p class="hint">在主机配置 QCO_NODES 后，可以把文案、配图、海报和短视频交给不同电脑自动完成。安装方法见运行包 docs/fleet.md。</p>');
+  const invite=fleet.pairing?btn('inviteNode','接入电脑','btn primary small','plus'):'';
+  if(!fleet.nodes.length&&!fleet.tasks.length)return section('多机制作','agent',
+    '<p class="hint">'+(invite?'让 Agent 按在线工具和模型分配文案、配图、海报和短片。接入多台具备同一能力的电脑后，设备掉线时其他电脑可以接手。':
+      '请在主机设置 QCO_TOKEN 后直接登录主机接入电脑，或配置 QCO_NODES。安装方法见运行包 docs/fleet.md。')+'</p>',invite);
   const nodes=fleet.nodes.map(n=>{
     const s=n.score;
     const {mode,rows}=fleetTools(n);
@@ -99,10 +221,11 @@ function fleetPanel(){
       '<div class="fleetPerf"><div>已验收<strong>'+fmt(s.accepted)+'</strong></div><div>失败或中断<strong>'+fmt(s.failed)+'</strong></div></div>'+
       (n.daily_limit?'<p class="hint">今日已派 '+fmt(n.today)+' / '+fmt(n.daily_limit)+' 次 · UTC</p>':'')+
       '<div class="split"><small>'+esc(n.working?fleetLabels[n.working]+' 进行中':n.last_seen?'最近在线 '+clock(n.last_seen,false):'等待连接')+'</small>'+
-      btn(s.disabled?'enableNode':'disableNode',s.disabled?'启用整机':'停用整机','subbtn',s.disabled?'play':'pause',n.name)+'</div></article>';
+      btn(s.disabled?'enableNode':'disableNode',s.disabled?'启用整机':'停用整机','subbtn',s.disabled?'play':'pause',n.name)+'</div>'+
+      (fleet.pairing&&n.paired?'<div class="split fleetPaired"><small>已配对</small>'+btn('revokeNode','解除配对','subbtn','logout',n.name)+'</div>':'')+'</article>';
   }).join('');
   const tasks=fleet.tasks.slice().sort((a,b)=>Number(fleetException(b))-Number(fleetException(a))||Number(fleetClosed(a))-Number(fleetClosed(b))||b.updated_at-a.updated_at);
-  return section('制作节点','agent','<div class="fleetNodes">'+nodes+'</div><p class="hint">同一工具连续失败两次后冷却 60 秒，连续失败五次自动停用，其他工具继续接单。各工具共用整机额度。停用整机会撤销当前执行权。</p>',stamp(fleet.nodes.filter(n=>n.online).length+' 台在线','mint'))+
+  return section('制作节点','agent','<div class="fleetNodes">'+nodes+'</div><p class="hint">同一工具连续失败两次后冷却 60 秒，连续失败五次自动停用，其他工具继续接单。各工具共用整机额度。停用整机会撤销当前执行权。</p>',stamp(fleet.nodes.filter(n=>n.online).length+' 台在线','mint')+invite)+
     (tasks.length?section('制作任务','graph',productionRows(tasks.slice(0,30)),stamp('最近及异常 · '+Math.min(tasks.length,30)+' 项')):'');
 }
 async function viewAsset(id){
@@ -124,6 +247,12 @@ document.addEventListener('click',event=>{
   const el=event.target.closest('[data-action]');
   if(!el||changing||el.disabled)return;
   const {action,id}=el.dataset;
+  if(action==='inviteNode')inviteNode();
+  if(action==='copyInvite')copyText(sheet.querySelector('#fleetCode').value,el,el.parentNode);
+  if(action==='smartTools')smartTools(el.form);
+  if(action==='revokeNode'&&confirm('解除与「'+id+'」的配对？当前执行权将被撤销，重新接入需要新的接入码。已发给工具的请求可能仍会计费。')){
+    act('fleet/revoke/'+idPath(id),{},'已解除配对');
+  }
   if(action==='previewAsset')viewAsset(id).catch(e=>warn(e.message));
   if(action==='retryAsset'){
     const task=snapshot.fleet.tasks.find(t=>t.id===id);

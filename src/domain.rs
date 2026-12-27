@@ -32,6 +32,8 @@ pub struct Plan {
     pub product: String,
     #[serde(default)]
     pub selling_points: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub campaign_brief: String,
     #[serde(default)]
     pub audience: String,
     pub price_cents: i64,
@@ -72,11 +74,16 @@ impl Plan {
         // Also check material which a particular template might omit.
         let d = Draft {
             title: self.product.clone(),
-            body: ["商品资料", &self.selling_points, &self.audience]
-                .into_iter()
-                .filter(|s| !s.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
+            body: [
+                "商品资料",
+                &self.selling_points,
+                &self.audience,
+                &self.campaign_brief,
+            ]
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
             asset: "素材".into(),
             kind: "资料".into(),
         };
@@ -89,6 +96,7 @@ impl Plan {
             (&self.title, 100, true),
             (&self.product, 80, true),
             (&self.selling_points, 1000, false),
+            (&self.campaign_brief, 200, false),
             (&self.audience, 150, false),
         ] {
             check(

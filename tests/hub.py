@@ -164,7 +164,9 @@ class HubTest(unittest.TestCase):
         now = int(time.time())
         for name in self.owner:
             self.assertEqual(self.signed(self.event(name, now))["action"], "applied")
-        for path in ["/api/worker/claim", "/api/node/claim", "/api/erp/import",
+        self.assertFalse(self.call("alpha")["fleet"]["pairing"])
+        for path in ["/api/node/join", "/api/fleet/invite", "/api/fleet/revoke/node",
+                     "/api/node/heartbeat", "/api/worker/claim", "/api/node/claim", "/api/erp/import",
                      "/api/erp/%69mport", "/api/erp/../node", "/billing/stripe"]:
             self.call("alpha", path, {}, status=404)
         self.call("alpha", "/api/state?anything=1", status=400)

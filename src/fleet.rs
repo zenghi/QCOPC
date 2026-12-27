@@ -23,6 +23,10 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 mod media;
+mod pairing;
+use pairing::{Identity, Invitation};
+const HEARTBEAT_TTL: i64 = 22;
+const MAX_LEASE: i64 = 180;
 const CAPS: [&str; 4] = ["copy", "illustrate", "poster", "video"];
 const MAX_TRIES: u8 = 3;
 
@@ -35,19 +39,24 @@ struct Registration {
     daily_limit: Option<u32>,
     capabilities: Vec<String>,
 }
-#[derive(Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 struct Grant {
     daily_limit: Option<u32>,
-    token: String,
+    digest: [u8; 32],
     caps: Vec<String>,
 }
 #[derive(Default, Clone)]
 struct Presence {
+    standby_models: Vec<String>,
+    tools: BTreeMap<String, String>,
+    pulse: Option<(String, i64)>,
     at: i64,
     caps: Vec<String>,
 }
 #[derive(Default, Clone)]
 pub struct Fleet {
+    pairing: bool,
+    invites: Arc<Mutex<BTreeMap<String, Invitation>>>,
     grants: BTreeMap<String, Grant>,
     live: Arc<Mutex<BTreeMap<String, Presence>>>,
     missing_since: Arc<Mutex<BTreeMap<String, i64>>>,
@@ -55,6 +64,8 @@ pub struct Fleet {
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Pool {
+    #[serde(default)]
+    paired: BTreeMap<String, Grant>,
     tasks: Vec<Work>,
     stats: BTreeMap<String, Score>,
 }
@@ -154,6 +165,8 @@ impl Score {
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Work {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    model: String,
     id: String,
     goal: String,
     job: String,
@@ -163,6 +176,8 @@ struct Work {
     node: String,
     lease: String,
     expires: i64,
+    #[serde(default)]
+    heartbeat: bool,
     attempts: u8,
     updated_at: i64,
     detail: String,
@@ -174,6 +189,7 @@ impl Work {
     fn new(goal: &str, cap: &str, job: &str, requires: &str) -> Self {
         Self {
             id: id(),
+            model: String::new(),
             goal: goal.into(),
             job: job.into(),
             cap: cap.into(),
@@ -182,6 +198,7 @@ impl Work {
             node: String::new(),
             lease: String::new(),
             expires: 0,
+            heartbeat: false,
             attempts: 0,
             updated_at: now(),
             detail: "等待匹配在线工具".into(),
@@ -189,6 +206,18 @@ impl Work {
             size: 0,
             hash: String::new(),
         }
+    }
+    // Store the hard deadline durably. Heartbeats are lease-scoped and only
+    // live in memory: startup already fences off all previously running work.
+    fn deadline(&self, presence: Option<&Presence>) -> i64 {
+        if !self.heartbeat {
+            return self.expires;
+        }
+        let last = presence
+            .and_then(|p| p.pulse.as_ref())
+            .filter(|(lease, _)| lease == &self.lease)
+            .map_or(self.updated_at, |(_, at)| *at);
+        self.expires.min(last + HEARTBEAT_TTL)
     }
     fn running(&self) -> bool {
         self.state == "running"
@@ -199,9 +228,16 @@ impl Work {
         self.updated_at = now();
         self.lease.clear();
         self.expires = 0;
+        self.heartbeat = false;
     }
 }
 impl Pool {
+    fn withdraw(&mut self, n: &str) {
+        for w in self.tasks.iter_mut().filter(|w| w.node == n && w.running()) {
+            w.transition("queued", "节点已撤销，等待重新分配");
+            w.attempts = w.attempts.saturating_sub(1);
+        }
+    }
     pub fn pending_copy(&self, id: &str) -> bool {
         self.tasks
             .iter()
@@ -268,24 +304,16 @@ impl Fleet {
                 .context("QCO_NODES 格式错误")?;
         let mut pool = Self {
             dir: path.join("assets"),
+            pairing: env::var_os("QCO_TOKEN").is_some(),
             ..Self::default()
         };
         ensure!(list.len() <= 128, "节点数量超限");
         for r in list {
             ensure!(
-                !matches!(r.name.as_str(), "" | "." | ".." | "本机")
-                    && r.name.chars().count() <= 40
-                    && r.name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || "._-".contains(c))
-                    && !pool.grants.contains_key(&r.name),
+                pairing::valid_name(&r.name) && !pool.grants.contains_key(&r.name),
                 "制作节点名称无效或重复"
             );
-            ensure!(
-                !r.capabilities.is_empty()
-                    && r.capabilities.iter().all(|c| CAPS.contains(&c.as_str())),
-                "未知节点能力"
-            );
+            ensure!(pairing::valid_caps(&r.capabilities), "未知节点能力");
             ensure!(
                 r.key_env.starts_with("QCO_NODE_KEY_")
                     && r.key_env
@@ -307,7 +335,7 @@ impl Fleet {
                 r.name,
                 Grant {
                     daily_limit: r.daily_limit,
-                    token,
+                    digest: pairing::fingerprint(&token),
                     caps: r.capabilities,
                 },
             );
@@ -318,25 +346,25 @@ impl Fleet {
         );
         Ok(pool)
     }
-    pub fn enabled(&self) -> bool {
-        !self.grants.is_empty()
+    fn enabled(&self, pool: &Pool) -> bool {
+        !self.grants.is_empty() || !pool.paired.is_empty()
     }
-    fn has(&self, c: &str) -> bool {
-        self.grants.values().any(|g| g.caps.iter().any(|s| s == c))
+    fn has(&self, pool: &Pool, c: &str) -> bool {
+        self.all(pool).any(|(_, g)| g.caps.iter().any(|s| s == c))
     }
-    pub fn validate(&self, p: &Plan) -> Validation<()> {
+    pub fn validate(&self, pool: &Pool, p: &Plan) -> Validation<()> {
         if !matches!(
             p.creative.as_str(),
             "" | "poster" | "video" | "ai_poster" | "ai_video"
         ) {
             return Err("未知素材类型".into());
         }
-        if p.node_copy && (p.use_models || !self.has("copy")) {
+        if p.node_copy && (p.use_models || !self.has(pool, "copy")) {
             return Err("请单独选择已接入的文案节点或主机模型".into());
         }
         if !p.creative.is_empty() {
-            if !self.has(p.creative.trim_start_matches("ai_"))
-                || (p.creative.starts_with("ai_") && !self.has("illustrate"))
+            if !self.has(pool, p.creative.trim_start_matches("ai_"))
+                || (p.creative.starts_with("ai_") && !self.has(pool, "illustrate"))
             {
                 return Err("未配置对应的制作工具".into());
             }
@@ -373,7 +401,7 @@ impl Fleet {
             let mut available = BTreeSet::new();
             for (name, p) in live.iter() {
                 let score = l.fleet.stats.get(name);
-                let limit = self.grants.get(name).and_then(|g| g.daily_limit);
+                let limit = self.grant(&l.fleet, name).and_then(|g| g.daily_limit);
                 if score.is_some_and(|s| s.disabled || s.spent(t, limit)) {
                     continue;
                 }
@@ -419,12 +447,13 @@ impl Fleet {
         let live = self.live.lock().unwrap();
         let missing = self.missing_since.lock().unwrap();
         let unrated = Score::default();
-        let nodes: Vec<_> = self.grants.iter().map(|(n, g)| {
+        let nodes: Vec<_> = self.all(&l.fleet).map(|(n, g)| {
             let p = live.get(n).cloned().unwrap_or_default();
             let score = l.fleet.stats.get(n).unwrap_or(&unrated);
             let current = l.fleet.tasks.iter().find(|w| w.node == *n && w.running());
             json!({
                 "name": n, "last_seen": p.at, "online": t - p.at <= 18 || current.is_some(),
+                "paired":l.fleet.paired.contains_key(n), "tools":p.tools, "standby_models":p.standby_models,
                 "capabilities": g.caps, "active_caps": p.caps, "today": score.today(t),
                 "daily_limit": g.daily_limit, "score": score.snapshot(&g.caps, t), "working": current.map(|w| w.cap.as_str())
             })
@@ -436,6 +465,7 @@ impl Fleet {
             .map(|w| {
                 let mut v = json!(w);
                 v.as_object_mut().unwrap().remove("lease");
+                v["expires"] = json!(w.deadline(live.get(&w.node)));
                 if !l.paused
                     && w.state == "queued"
                     && missing.get(&w.id).is_some_and(|since| t - since >= 30)
@@ -447,20 +477,8 @@ impl Fleet {
                 v
             })
             .collect();
-        json!({"nodes":nodes,"tasks":tasks})
+        json!({"pairing":self.pairing,"nodes":nodes,"tasks":tasks})
     }
-    pub(crate) fn identity(&self, headers: &HeaderMap) -> Option<String> {
-        let token = headers
-            .get(header::AUTHORIZATION)?
-            .to_str()
-            .ok()?
-            .strip_prefix("Bearer ")?;
-        self.grants
-            .iter()
-            .find(|(_, g)| bool::from(g.token.as_bytes().ct_eq(token.as_bytes())))
-            .map(|(n, _)| n.clone())
-    }
-
     // Rank live and free agents, favor a new executor after failure. A task
     // only goes to a node that both the operator and the tool have authorized.
     fn pick(&self, l: &Ledger, name: &str, requested: &[String]) -> Option<usize> {
@@ -480,60 +498,81 @@ impl Fleet {
             return None;
         }
         let unrated = Score::default();
-        l.fleet
-            .tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| {
-                // A newer poll with the same identity may have changed the
-                // live capabilities. Respect this request at both lease checks.
-                w.state == "queued"
-                    && requested.contains(&w.cap)
-                    && l.fleet.ready(w)
-                    && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
-            })
-            .find_map(|(i, w)| {
-                let best = live
-                    .iter()
-                    .filter(|(n, p)| !busy.contains(n) && t - p.at <= 8 && p.caps.contains(&w.cap))
-                    .filter_map(|(n, _)| {
-                        let score = l.fleet.stats.get(n).unwrap_or(&unrated);
-                        let tool = score.tool(&w.cap);
-                        if score.disabled
-                            || tool.disabled
-                            || tool.cooldown > t
-                            || score.spent(t, self.grants[n].daily_limit)
-                        {
-                            return None;
-                        }
-                        let prior_fail = w.attempts > 0 && &w.node == n;
-                        // Success count alone must not starve a fresh worker.
-                        // Penalize observed failures, then spread equally reliable
-                        // work across the day's least-used eligible machines.
-                        let failure_rate = tool.failed * 100 / (tool.accepted + tool.failed + 3);
-                        Some((
-                            (
-                                prior_fail,
-                                tool.streak,
-                                failure_rate,
-                                score.today(t),
-                                // Break equivalent bids in favor of the caller.
-                                // Never wait for a particular machine's next poll.
-                                n.as_str() != name,
-                            ),
-                            n,
-                        ))
-                    })
-                    .min_by_key(|x| x.0);
-                best.filter(|(_, n)| n.as_str() == name).map(|_| i)
-            })
+        // If only this computer can do the next video, leave ordinary copy
+        // to a peer. Compare the eligible pools only for tools we can serve.
+        let mut chosen = None;
+        let mut smallest = usize::MAX;
+        let mut eligible_caps = BTreeSet::new();
+        for (i, w) in l.fleet.tasks.iter().enumerate().filter(|(_, w)| {
+            // A newer poll with the same identity may have changed the
+            // live capabilities. Respect this request at both lease checks.
+            w.state == "queued"
+                && requested.contains(&w.cap)
+                && l.fleet.ready(w)
+                && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
+        }) {
+            if eligible_caps.contains(&w.cap) {
+                continue;
+            }
+            let mut count = 0;
+            let best = live
+                .iter()
+                .filter(|(n, p)| !busy.contains(n) && t - p.at <= 8 && p.caps.contains(&w.cap))
+                .filter_map(|(n, _)| {
+                    let score = l.fleet.stats.get(n).unwrap_or(&unrated);
+                    let tool = score.tool(&w.cap);
+                    if score.disabled
+                        || tool.disabled
+                        || tool.cooldown > t
+                        || score.spent(t, self.grant(&l.fleet, n)?.daily_limit)
+                    {
+                        return None;
+                    }
+                    let prior_fail = w.attempts > 0 && &w.node == n;
+                    // Success count alone must not starve a fresh worker.
+                    // Penalize observed failures, then spread equally reliable
+                    // work across the day's least-used eligible machines.
+                    let failure_rate = tool.failed * 100 / (tool.accepted + tool.failed + 3);
+                    Some((
+                        (
+                            prior_fail,
+                            tool.streak,
+                            failure_rate,
+                            score.today(t),
+                            // Break equivalent bids in favor of the caller.
+                            // Never wait for a particular machine's next poll.
+                            n.as_str() != name,
+                        ),
+                        n,
+                    ))
+                })
+                .inspect(|_| count += 1)
+                .min_by_key(|x| x.0);
+            if best.is_some_and(|(_, n)| n == name) {
+                eligible_caps.insert(&w.cap);
+                if count < smallest {
+                    smallest = count;
+                    chosen = Some(i);
+                }
+                if smallest == 1 || eligible_caps.len() == requested.len() {
+                    break;
+                }
+            }
+        }
+        chosen
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
+    #[serde(default)]
+    standby_models: Vec<String>,
     capabilities: Vec<String>,
+    #[serde(default)]
+    heartbeat: bool,
+    #[serde(default)]
+    tools: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -548,18 +587,43 @@ struct Finish {
     failed: bool,
 }
 impl Engine {
-    fn node_claim(&self, n: &str, c: Claim) -> Validation<Value> {
-        let allowed = &self.fleet.grants[n].caps;
-        if c.capabilities.iter().any(|s| !allowed.contains(s)) {
-            return Err("节点越权申请工具".into());
+    fn node_claim(&self, identity: &Identity, c: Claim) -> Validation<Value> {
+        let n = &identity.name;
+        let invalid = |label: &str| {
+            label.trim().is_empty()
+                || label.chars().count() > 80
+                || label.contains(char::is_control)
+                || label.contains("://")
+                || self.bridges.sensitive(&json!(label))
+        };
+        if c.tools.len() > CAPS.len()
+            || c.tools
+                .iter()
+                .any(|(cap, label)| !c.capabilities.contains(cap) || invalid(label))
+            || c.standby_models.len() > 5
+            || c.standby_models.iter().enumerate().any(|(i, m)| {
+                c.tools.get("copy").is_none_or(|primary| primary == m)
+                    || invalid(m)
+                    || c.standby_models[..i].contains(m)
+            })
+        {
+            return Err("请只报告已启用工具的公开名称".into());
         }
-        self.fleet.live.lock().unwrap().insert(
-            n.to_string(),
-            Presence {
-                at: now(),
-                caps: c.capabilities.clone(),
-            },
-        );
+        self.store.read(|l| -> Validation<()> {
+            let allowed = &identity.verify(&self.fleet, &l.fleet)?.caps;
+            if (!c.capabilities.is_empty() && !pairing::valid_caps(&c.capabilities))
+                || c.capabilities.iter().any(|s| !allowed.contains(s))
+            {
+                return Err("节点越权申请工具".into());
+            }
+            let mut live = self.fleet.live.lock().unwrap();
+            let p = live.entry(n.clone()).or_default();
+            p.at = now();
+            p.caps = c.capabilities.clone();
+            p.tools = c.tools.clone();
+            p.standby_models = c.standby_models;
+            Ok(())
+        })?;
         if !self
             .store
             .read(|l| self.fleet.pick(l, n, &c.capabilities).is_some())
@@ -567,6 +631,7 @@ impl Engine {
             return Ok(json!({"task":null}));
         }
         self.store.change(|l| {
+            identity.verify(&self.fleet,&l.fleet)?;
             let Some(i)=self.fleet.pick(l,n,&c.capabilities) else { return Ok(json!({"task":null})) };
             let w=&l.fleet.tasks[i];
             let g=l.goals.iter().find(|g|g.id==w.goal).ok_or("找不到目标")?;
@@ -602,16 +667,26 @@ impl Engine {
             l.fleet.stats.entry(n.into()).or_default().charge(now());
             w.attempts+=1;
             w.transition("running","节点执行中");
-            w.node=n.to_string();w.lease=id();w.expires=now()+180;
+            w.node=n.to_string();
+            w.lease=id();
+            w.expires=w.updated_at+MAX_LEASE;
+            w.heartbeat=c.heartbeat;
+            if w.cap=="copy" { w.model=c.tools.get("copy").cloned().unwrap_or_default(); }
             let seed=platform.as_ref().map(|channel|content::generate(channel,&p.product,&p.selling_points,&p.audience,p.price_cents));
             let mut task=json!({"id":w.id,"lease":w.lease,"capability":w.cap,"platform":platform,"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"draft":seed,"ai":p.creative.starts_with("ai_")});
+            if w.cap=="copy" && !p.campaign_brief.is_empty() {
+                task["campaign_brief"]=json!(p.campaign_brief);
+            }
             if let Some(b64)=source{task["source_base64"]=json!(b64);}
             Ok(json!({"task":task}))
         })
     }
     pub fn recover_fleet(&self, startup: bool) -> Validation<()> {
         let t = now();
-        let expire = |w: &Work| w.running() && (startup || w.expires <= t);
+        let expire = |w: &Work| {
+            w.running()
+                && (startup || w.deadline(self.fleet.live.lock().unwrap().get(&w.node)) <= t)
+        };
         if !self
             .store
             .read(|l| !self.fleet.stalled(l, t).is_empty() || l.fleet.tasks.iter().any(expire))
@@ -638,19 +713,25 @@ impl Engine {
                 .map(|(i, _)| i)
                 .collect();
             for i in indices {
-                failure(l, i, "节点执行中断或超时")
+                let w = &l.fleet.tasks[i];
+                let why = if w.heartbeat && !startup && w.expires > t {
+                    "节点心跳中断，执行权已收回"
+                } else {
+                    "节点执行中断或超时"
+                };
+                failure(l, i, why)
             }
             Ok(())
         })
     }
-    fn node_complete(&self, n: &str, r: Finish) -> Validation<()> {
+    fn node_complete(&self, n: &str, r: Finish) -> Validation<bool> {
         let index = |l: &Ledger| {
             l.fleet.tasks.iter().position(|w| {
                 w.id == r.id
                     && w.node == n
                     && w.running()
                     && w.lease == r.lease
-                    && w.expires > now()
+                    && w.deadline(self.fleet.live.lock().unwrap().get(n)) > now()
             })
         };
         let w = self
@@ -683,11 +764,15 @@ impl Engine {
                 });
                 if !valid {
                     failure(l, i, "文案未通过验收");
-                    return Ok(());
+                    return Ok(false);
                 }
                 let j = l.jobs.iter_mut().find(|j| j.id == w.job).unwrap();
                 j.draft = r.draft;
-                j.model = "节点 AI".into();
+                j.model = if w.model.is_empty() {
+                    "节点 AI".into()
+                } else {
+                    w.model.clone()
+                };
                 j.worker = n.into();
                 j.attempts = w.attempts.into();
                 j.transition(Status::Review, "已由文案节点起草，等待复验");
@@ -698,7 +783,7 @@ impl Engine {
                 item.hash = hash;
             } else {
                 failure(l, i, "制作失败或素材格式不符");
-                return Ok(());
+                return Ok(false);
             }
             l.fleet.tasks[i].transition("done", "已通过节点交付检查");
             l.fleet
@@ -707,7 +792,7 @@ impl Engine {
                 .or_default()
                 .success(&w.cap, now());
             l.log(&w.goal, format!("{n} · {} 已交付", label(&w.cap)), "ok");
-            Ok(())
+            Ok(true)
         })
     }
 }
@@ -757,17 +842,20 @@ fn response(result: Validation<Value>) -> Response {
 }
 async fn claim(
     State(e): State<Engine>,
-    axum::Extension(name): axum::Extension<String>,
+    axum::Extension(identity): axum::Extension<Identity>,
     Json(c): Json<Claim>,
 ) -> Response {
-    response(e.node_claim(&name, c))
+    response(e.node_claim(&identity, c))
 }
 async fn finish(
     State(e): State<Engine>,
-    axum::Extension(name): axum::Extension<String>,
+    axum::Extension(identity): axum::Extension<Identity>,
     Json(c): Json<Finish>,
 ) -> Response {
-    response(e.node_complete(&name, c).map(|_| json!({"ok":true})))
+    response(
+        e.node_complete(&identity.name, c)
+            .map(|accepted| json!({"ok":true,"accepted":accepted})),
+    )
 }
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -783,14 +871,19 @@ async fn control(
     response(
         e.store
             .change(|l| {
-                let grant = e.fleet.grants.get(&n).ok_or("未注册节点")?;
+                let grant = e.fleet.grant(&l.fleet, &n).ok_or("未注册节点")?;
+                if let SetEnabled::Tool { capability, .. } = &c {
+                    if !grant.caps.contains(capability) {
+                        return Err("只能恢复该设备已注册的工具".into());
+                    }
+                }
                 let score = l.fleet.stats.entry(n.clone()).or_default();
                 let enabled = match c {
                     SetEnabled::Tool {
                         enabled,
                         capability,
                     } => {
-                        if !enabled || !grant.caps.contains(&capability) {
+                        if !enabled {
                             return Err("只能恢复该设备已注册的工具".into());
                         }
                         if score.disabled {
@@ -812,15 +905,7 @@ async fn control(
                 };
                 score.disabled = !enabled;
                 if !enabled {
-                    for w in l
-                        .fleet
-                        .tasks
-                        .iter_mut()
-                        .filter(|w| w.node == n && w.running())
-                    {
-                        w.transition("queued", "节点已撤销，等待重新分配");
-                        w.attempts = w.attempts.saturating_sub(1);
-                    }
+                    l.fleet.withdraw(&n);
                 }
                 l.log(
                     "",
@@ -852,9 +937,51 @@ async fn retry(State(e): State<Engine>, Path(id): Path<String>, Json(_): Json<Re
             .map(|_| e.snapshot()),
     )
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Heartbeat {
+    id: String,
+    lease: String,
+}
+
+async fn heartbeat(
+    State(e): State<Engine>,
+    axum::Extension(identity): axum::Extension<Identity>,
+    Json(h): Json<Heartbeat>,
+) -> Response {
+    response(e.store.read(|l| {
+        let mut live = e.fleet.live.lock().unwrap();
+        let p = live.get_mut(&identity.name).ok_or("设备未上线")?;
+        let t = now();
+        let w = l
+            .fleet
+            .tasks
+            .iter()
+            .find(|w| {
+                w.heartbeat
+                    && w.running()
+                    && w.node == identity.name
+                    && w.id == h.id
+                    && w.lease == h.lease
+                    && w.deadline(Some(p)) > t
+            })
+            .ok_or("任务执行权已变更")?;
+        p.at = t;
+        p.pulse = Some((w.lease.clone(), t));
+        Ok(json!({"ok":true,"expires":w.deadline(Some(p))}))
+    }))
+}
 pub fn routes() -> Router<Engine> {
     Router::new()
-        .route("/api/node/claim", post(claim))
+        .merge(pairing::routes())
+        .route(
+            "/api/node/heartbeat",
+            post(heartbeat).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/node/claim",
+            post(claim).layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/api/node/finish", post(finish))
         .route("/api/fleet/nodes/{name}", post(control))
         .route("/api/fleet/retry/{id}", post(retry))
@@ -884,6 +1011,29 @@ pub fn routes() -> Router<Engine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_current_lease_can_extend_the_heartbeat_deadline() {
+        let mut task = Work::new("g", "copy", "j", "");
+        task.transition("running", "test");
+        task.lease = id();
+        task.updated_at = 100;
+        task.expires = 280;
+        let mut p = Presence {
+            at: 119,
+            ..Default::default()
+        };
+        // Clients without heartbeat support retain the original hard limit.
+        assert_eq!(task.deadline(Some(&p)), 280);
+        task.heartbeat = true;
+        assert_eq!(task.deadline(None), 122);
+        p.pulse = Some((id(), 118));
+        assert_eq!(task.deadline(Some(&p)), 122);
+        p.pulse = Some((task.lease.clone(), 118));
+        assert_eq!(task.deadline(Some(&p)), 140);
+        p.pulse = Some((task.lease.clone(), 267));
+        assert_eq!(task.deadline(Some(&p)), 280);
+    }
+
     #[test]
     fn old_node_limits_survive_upgrade_without_guessing_which_tool_failed() {
         let mut score: Score = serde_json::from_value(json!({
@@ -927,13 +1077,17 @@ mod tests {
             pool.grants.insert(
                 n.into(),
                 Grant {
-                    token: id(),
+                    digest: pairing::fingerprint(&id()),
                     caps: both.clone(),
                     daily_limit: None,
                 },
             );
         }
-        let presence = |caps| Presence { at: t, caps };
+        let presence = |caps| Presence {
+            at: t,
+            caps,
+            ..Default::default()
+        };
         pool.live
             .lock()
             .unwrap()
@@ -970,6 +1124,50 @@ mod tests {
     }
 
     #[test]
+    fn versatile_node_takes_the_only_job_its_peer_cannot_do() {
+        let mut fleet = Fleet::default();
+        let mut ledger = Ledger::default();
+        for (key, creative) in [("first", ""), ("second", "video")] {
+            let plan = serde_json::from_value(json!({
+                "request_id":key,"title":"新品","product":"手表","price_cents":900,
+                "cost_cents":200,"margin_pct":10,"stock":50,"platforms":["微博"],
+                "node_copy":creative.is_empty(),"creative":creative
+            }))
+            .unwrap();
+            ledger.create(plan, "", &[], "").unwrap();
+        }
+        let both = vec!["copy".to_owned(), "video".to_owned()];
+        let copy = vec!["copy".to_owned()];
+        for (n, caps) in [("studio", both.clone()), ("office", copy.clone())] {
+            fleet.grants.insert(
+                n.into(),
+                Grant {
+                    digest: pairing::fingerprint(&id()),
+                    caps: caps.clone(),
+                    daily_limit: None,
+                },
+            );
+            fleet.live.lock().unwrap().insert(
+                n.into(),
+                Presence {
+                    at: now(),
+                    caps,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(fleet.pick(&ledger, "studio", &both), Some(1));
+        assert_eq!(fleet.pick(&ledger, "office", &copy), Some(0));
+        ledger
+            .fleet
+            .stats
+            .entry("office".into())
+            .or_default()
+            .disabled = true;
+        assert_eq!(fleet.pick(&ledger, "studio", &both), Some(0));
+    }
+
+    #[test]
     fn quarantined_tool_does_not_hold_up_fallback_on_a_healthy_machine() {
         let pool = Fleet::default();
         let mut ledger = Ledger::default();
@@ -993,6 +1191,7 @@ mod tests {
                 Presence {
                     caps: vec!["poster".into(), "copy".into()],
                     at: t + delta,
+                    ..Default::default()
                 },
             );
             let expected = if delta == 0 { vec![] } else { vec![1] };
@@ -1040,6 +1239,7 @@ mod tests {
             Presence {
                 at: start + 1179,
                 caps: vec!["copy".into()],
+                ..Default::default()
             },
         );
         assert_eq!(pool.stalled(&l, start + 1179), vec![0]);

@@ -79,11 +79,21 @@ def run(case, page):
         form.locator(f'[name="{key}"]').fill(value)
     for option in form.locator('[name="platforms"]').all():
         option.set_checked(option.get_attribute("value") == "小红书")
-    form.locator('[name="node_copy"]').check()
+    # Only smart selections can drop an incompatible asset. The publication
+    # checkbox never grants a channel that the server hasn't authorized.
+    form.locator('[data-action="smartTools"]').click()
+    expect(form.locator('[name="node_copy"]')).to_be_checked()
+    expect(form.locator('[name="creative"]')).to_have_value("poster")
+    form.locator('[name="auto_publish"]').check()
+    expect(form.locator('[name="creative"]')).to_have_value("")
+    form.locator('[name="auto_publish"]').uncheck()
     form.locator('[name="creative"]').select_option("poster")
     upload = form.locator('[name="source"]')
     expect(upload).to_be_visible()
     upload.set_input_files({"name": "fixture.png", "mimeType": "image/png", "buffer": fleet.png()})
+    form.locator('[name="auto_publish"]').check()
+    expect(form.locator('[name="creative"]')).to_have_value("poster")
+    form.locator('[name="auto_publish"]').uncheck()
     expect(form.locator('[name="auto_publish"]')).not_to_be_checked()
     with page.expect_response(case.server + "/api/fleet/upload") as uploaded, \
             page.expect_response(case.server + "/api/goals") as created:
@@ -125,7 +135,7 @@ def run(case, page):
         click("close")
 
     visit("devices")
-    studio = page.locator(".fleetNode").filter(has_text="studio")
+    studio = page.locator(".fleetNode").filter(has=page.get_by_text("studio", exact=True))
     capture("nodes")
     studio.locator('[data-action="disableNode"]').click()
     expect(studio.get_by_text("已停用", exact=True)).to_be_visible()
@@ -164,7 +174,7 @@ def check_tool_recovery(case, page):
     # A fast phone clock must not appear to end a server-side cooldown early.
     page.clock.set_fixed_time(datetime.now(timezone.utc) + timedelta(minutes=5))
     page.goto(case.server + "/#devices")
-    studio = page.locator(".fleetNode").filter(has_text="studio")
+    studio = page.locator(".fleetNode").filter(has=page.get_by_text("studio", exact=True))
     recover = studio.get_by_role("button", name="恢复竖屏短片")
     for width in (1440, 390, 320):
         page.set_viewport_size({"width": width, "height": 850})
@@ -193,6 +203,86 @@ def check_tool_recovery(case, page):
     print("Tool recovery passed: mixed capability health, machine isolation and mobile recovery.")
 
 
+def check_pairing(case, page):
+    page.goto(case.server + "/#devices")
+    page.set_viewport_size({"width": 320, "height": 850})
+    sheet = page.locator("#sheet")
+    code = sheet.locator("#fleetCode")
+    invite = page.locator('[data-action="inviteNode"]')
+    form = sheet.locator("#inviteNode")
+    name = "工作室-2"
+    invite.click()
+    expect(form.locator(".warning")).to_contain_text("HTTPS")
+    assert sheet.evaluate("el => el.scrollWidth <= el.clientWidth")
+    form.locator('[name="name"]').fill(name)
+    form.locator('[name="daily_limit"]').fill("6")
+    for item in form.locator('[name="capabilities"]').all():
+        item.set_checked(item.get_attribute("value") == "copy")
+    with page.expect_response(case.server + "/api/fleet/invite") as response:
+        form.locator('[type="submit"]').click()
+    assert response.value.ok
+    assert response.value.request.post_data_json == {
+        "name": name, "capabilities": ["copy"], "daily_limit": 6
+    }
+    case.keys["invite"] = response.value.json()["code"]
+    assert code.input_value() == case.server + "#" + case.keys["invite"]
+    assert sheet.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert page.evaluate("""() => ![location.href, JSON.stringify(sessionStorage),
+        JSON.stringify(localStorage)].some(v => v.includes('qci_'))""")
+    # Dismissal clears the secret, but the code can still be redeemed once.
+    sheet.locator('[data-action="close"]').first.click()
+    expect(code).to_have_count(0)
+    joined = case.call("/node/join", {}, "invite")
+    case.keys[name] = joined["token"]
+    label = "Ollama · " + "Q" * 69
+    case.call("/node/claim", {"capabilities": ["copy"], "tools": {"copy": label},
+                              "standby_models": ["LM Studio · Backup"]}, name)
+    card = page.locator(".fleetNode").filter(has_text=name)
+    expect(card).to_contain_text(label)
+    expect(card).to_contain_text("LM Studio · Backup")
+    expect(card).to_contain_text("0 / 6")
+    expect(page.locator('.fleetNode').filter(has=page.get_by_text("studio", exact=True)).locator(
+        '[data-action="revokeNode"]')).to_have_count(0)
+    for width in (320, 390, 1440):
+        page.set_viewport_size({"width": width, "height": 850})
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    card.locator('[data-action="revokeNode"]').click()
+    expect(card).to_have_count(0)
+    case.call("/node/claim", {"capabilities": ["copy"]}, name, 401)
+    print("Pairing passed: mobile invitation, tools, model names, credential dismissal and revocation.")
+
+
+def check_repeat_campaign(case, page):
+    page.set_viewport_size({"width": 320, "height": 820})
+    studio = page.locator(".fleetNode").filter(has=page.get_by_text("studio", exact=True))
+    studio.locator('[data-action="disableNode"]').click()
+    expect(studio.get_by_text("已停用", exact=True)).to_be_visible()
+    page.locator('[data-action="new"]:visible').first.click()
+    form = page.locator("#create")
+    old = next(g for g in case.call("/state")["goals"] if g["title"] == TITLE)
+    form.locator(".campaignReuse select").select_option(old["id"])
+    form.locator('[data-action="reuseCampaign"]').click()
+    expect(form.locator(".campaignReview")).to_contain_text(PRODUCT)
+    expect(form.locator('[name="node_copy"]')).to_be_checked()
+    expect(form.locator('[name="creative"]')).to_have_value("")
+    expect(form.locator('[name="auto_publish"]')).not_to_be_checked()
+    brief = "向通勤人群介绍轻便机身"
+    form.locator('[name="campaign_brief"]').fill(brief)
+    assert page.locator("#sheet").evaluate("el => el.scrollWidth <= el.clientWidth")
+    with page.expect_response(case.server + "/api/goals") as response:
+        form.locator('[type="submit"]').click()
+    assert response.value.ok
+    goal = response.value.json()["goals"][0]
+    assert goal["title"] == goal["campaign_brief"] == brief
+    assert goal["product"] == PRODUCT and goal["platforms"] == ["小红书"]
+    assert not goal["auto_publish"] and not goal["source_id"] and not goal["qty"]
+    case.wait(lambda s: any(t["goal"] == goal["id"] and t["state"] == "done" for t in s["fleet"]["tasks"]))
+    assert case.prompts[-1]["campaign_brief"] == brief
+    assert not case.posts and not case.leak
+    print("Repeat campaign passed: mobile brief, automatic eligible tools, no old image or publish grant.")
+
+
 def main():
     case = fleet.Fleet()
     try:
@@ -209,8 +299,10 @@ def main():
             try:
                 page = browser.new_page(viewport={"width": 1440, "height": 950}, locale="zh-CN")
                 run(case, page)
+                check_pairing(case, page)
                 fleet.stop(studio_worker)
                 check_tool_recovery(case, page)
+                check_repeat_campaign(case, page)
             finally:
                 browser.close()
     finally:

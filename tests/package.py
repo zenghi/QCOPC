@@ -41,6 +41,9 @@ def test_native(directory):
         if windows:
             assert (root / "Start-QCOPC.cmd").is_file()
             assert (root / "Start-Studio.cmd").is_file()
+            assert (root / "Start-Node.cmd").is_file()
+        else:
+            assert os.access(root / "Start-Node.command", os.X_OK)
         smoke.ROOT = root
         smoke.BINARY = root / ("qcopc.exe" if windows else "qcopc")
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(smoke.Smoke)

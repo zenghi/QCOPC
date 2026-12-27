@@ -36,7 +36,7 @@ fn error(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn protect(
-    State((tokens, fleet)): State<(Tokens, crate::fleet::Fleet)>,
+    State((tokens, engine)): State<(Tokens, Engine)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -63,8 +63,13 @@ async fn protect(
         }
     }
     let path = request.uri().path();
-    if path.starts_with("/api/node/") {
-        let Some(name) = fleet.identity(headers) else {
+    if path == "/api/node/join" {
+        // A one-use bearer invitation is validated by the join handler itself.
+        if tokens.owner.is_none() {
+            return error(StatusCode::UNAUTHORIZED, "请先配置负责人令牌");
+        }
+    } else if path.starts_with("/api/node/") {
+        let Some(name) = engine.node_identity(headers) else {
             return error(StatusCode::UNAUTHORIZED, "节点身份验证失败");
         };
         request.extensions_mut().insert(name);
@@ -188,7 +193,7 @@ pub fn routes(state: Engine, tokens: Tokens) -> Router {
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(crate::fleet::routes())
         .layer(middleware::from_fn_with_state(
-            (tokens, state.fleet.clone()),
+            (tokens, state.clone()),
             protect,
         ))
         .with_state(state)
@@ -231,7 +236,7 @@ async fn create(State(e): State<Engine>, p: Input<Plan>) -> Response {
             if e.bridges.sensitive(&json!(plan)) {
                 return Err("请先移除资料中的访问凭证".into());
             }
-            e.fleet.validate(&plan)?;
+            e.fleet.validate(&l.fleet, &plan)?;
             l.create(plan, &e.model_profile, &e.allowed, &e.target)
         }),
     )

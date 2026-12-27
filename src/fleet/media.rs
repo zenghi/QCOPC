@@ -152,7 +152,7 @@ pub(super) struct Upload {
 }
 pub(super) async fn upload(State(e): State<Engine>, Json(data): Json<Upload>) -> Response {
     response((|| {
-        if !e.fleet.enabled() {
+        if !e.store.read(|l| e.fleet.enabled(&l.fleet)) {
             return Err("未配置制作节点".into());
         }
         let raw = decode("poster", &data.data_base64)?;

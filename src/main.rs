@@ -73,10 +73,8 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("data"));
     std::fs::create_dir_all(&path)?;
     let fleet = qcopc::fleet::Fleet::load(path.clone(), &mut bridges)?;
-    ensure!(
-        !fleet.enabled() || tokens.owner.is_some(),
-        "使用制作节点必须设置 QCO_TOKEN"
-    );
+    let store = Store::open(&path.join("qcopc.sqlite"))?;
+    store.read(|l| fleet.check_registry(l, &bridges))?;
     let target = if allowed.is_empty() {
         String::new()
     } else {
@@ -91,12 +89,7 @@ async fn main() -> Result<()> {
         );
         bridges.publish_target(&account)?
     };
-    let mut app = Engine::new(
-        Store::open(&path.join("qcopc.sqlite"))?,
-        bridges,
-        allowed,
-        target,
-    );
+    let mut app = Engine::new(store, bridges, allowed, target);
     app.fleet = fleet;
     app.recover_fleet(true).map_err(anyhow::Error::msg)?;
     app.recover_assignments(true).map_err(anyhow::Error::msg)?;

@@ -36,6 +36,8 @@ jobs:
           python3 tests/bridge.py
           python3 tests/assignments.py
           python3 tests/fleet.py
+          python3 tests/pairing.py
+          python3 tests/node_auto.py
           python3 tests/erp.py
           python3 tests/capacity.py
           python3 tests/shopify.py
@@ -54,6 +56,7 @@ jobs:
           python3 tests/fleet_browser.py
           QCO_TEST_MEDIA=1 python3 tests/fleet.py
           python3 tests/campaign.py
+          python3 tests/paired_flow.py
 
   packages:
     if: github.event_name != 'pull_request'

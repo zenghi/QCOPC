@@ -33,14 +33,22 @@
 | `GET /api/state` | 新增 `fleet.nodes` 和 `fleet.tasks`、`erp`、`inbox`、`publish_scopes`。节点令牌、任务执行权、消息原文和素材文件不在其中 |
 | `POST /api/emergency-pause` | 老板发送 `{}` 仅暂停主机派工，返回 `{"paused":true}`。企业网关允许有效身份在订阅失效时急停，不返回快照 |
 | `POST /api/fleet/upload` | 老板提交 `{"data_base64":"…"}`，PNG 最大 2 MiB，返回 `{"id":"…"}` 用于商品原图 |
-| `POST /api/goals` | 可传 `node_copy` 布尔值，与 `use_models` 互斥。可选 `creative` 为 `poster`、`video`、`ai_poster`、`ai_video` 或空字符串。非 AI 背景可配 `source_id`。使用节点必须带唯一 `request_id` |
-| `POST /api/node/claim` | 设备专属令牌，传 `{"capabilities":["poster"]}`，返回 `{"task":null}` 或任务，执行权 180 秒。派工同时核对设备授权、本次申请与当前在线能力 |
-| `POST /api/node/finish` | 同一节点提交 `id`、`lease`，另附 `draft`、`data_base64` 或 `failed:true`。返回 `{"ok":true}` 表示已收件，质检状态另查快照 |
+| `POST /api/goals` | 可选 `campaign_brief` 为最多 200 字的公开宣发重点，交给节点文案或主机文案模型。可传 `node_copy` 布尔值，与 `use_models` 互斥。可选 `creative` 为 `poster`、`video`、`ai_poster`、`ai_video` 或空字符串。非 AI 背景可配 `source_id`。使用节点必须带唯一 `request_id` |
+| `POST /api/fleet/invite` | 直接登录主机的老板发送 `{"name":"studio-2","capabilities":["copy","poster"],"daily_limit":30}`。每日派工次数可省略。返回 `{code,expires}`，到期时间为 Unix 秒。同名重发作废未用旧码 |
+| `POST /api/node/join` | 用接入码作 Bearer，发送 `{}`，仅成功一次。返回 `{name,token,capabilities}`。此后节点只使用自己的 token |
+| `POST /api/fleet/revoke/{name}` | 老板发送 `{}`，移除动态配对并收回该设备的在途任务。返回新状态。静态节点仍需从配置移除 |
+| `POST /api/node/claim` | 用设备令牌发送 `{"capabilities":["copy"],"heartbeat":true,"tools":{"copy":"Ollama · qwen3:4b"},"standby_models":["LM Studio · demo"]}`。返回 `{"task":null}` 或任务。主机取授权范围、当前在线能力与本次申请的交集 |
+| `POST /api/node/heartbeat` | 同一节点提交 `{id,lease}`，返回 `{ok:true,expires}`。新版节点每 5 秒续期，断联满 22 秒或总执行时长达 180 秒后不能再续期或提交。未开启心跳的旧版仍使用 180 秒固定期限 |
+| `POST /api/node/finish` | 同一节点提交 `id`、`lease`，另附 `draft`、`data_base64` 或 `failed:true`。返回 `{"ok":true,"accepted":true}` 表示收件并通过节点交付检查。若 `accepted:false`，由主机重新分派或回退，原节点不可重放。最终发布状态另查快照 |
 | `POST /api/fleet/nodes/{name}` | 老板发送 `{"enabled":false}` 撤销该设备当前执行权并停用整机，传 true 启用整机。发送 `{"enabled":true,"capability":"copy"}` 仅恢复该设备的文案工具 |
 | `POST /api/fleet/retry/{id}` | 老板发送 `{}` 重新制作受阻素材，原有实发授权仍有效 |
 | `GET /api/fleet/assets/{id}` | 老板按制作任务 ID 读取已校验的成品，返回 PNG 或 MP4 文件 |
 | `GET /api/inbox`、`GET /api/inbox/page/{n}` | 老板查看消息，页号从 0 起。同步用 `POST /api/inbox/sync` 发送 `{}`，回复用 `POST /api/inbox/{id}/reply` 发送 `{"text":"…"}` |
 | `GET /api/inbox/permit` | 本机社交桥使用独立收件箱令牌查询主机自动回复许可，返回 `{"enabled":true}` 或 `{"enabled":false}`。企业前端网关不转发此端点 |
+
+接入码有效 600 秒，主机重启后失效。仅允许在可信 HTTPS 根地址或本机回环 HTTP 下将 `根地址#接入码` 粘贴给节点程序。接入码与设备凭证不得放在 URL 查询、日志或业务字段中。企业网关不转发邀请、解除配对和节点 API。
+
+`fleet.pairing` 表示当前入口能否配对。节点的 `paired` 区分动态配对和静态注册。`tools` 仅报告本次申请的工具名称，`standby_models` 是最多五个备用文案模型名称，单个名称不超过 80 个字符。两字段均可省略，重启后等待节点再次上报。`capabilities:[]` 表示在线但暂时无可用工具。任务状态中的 `expires` 为当前有效期限，过期心跳和结果不会恢复原执行权。
 
 `fleet.nodes[].score` 保留节点累计验收数、失败数及整机停用标志 `disabled`。设备的所有工具共用 `today` 和 `daily_limit`。使用 `score.tools[能力名]` 查看单项 `accepted`、`failed`、`streak`、`last_success`、`cooldown`、`cooling` 和 `disabled`。以主机计算的 `cooling` 判断是否仍在冷却，`cooldown` 为截止时间戳。旧版的整机连败和冷却字段仅供兼容。
 

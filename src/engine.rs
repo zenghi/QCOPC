@@ -48,7 +48,11 @@ fn active(l: &Ledger, j: &Job) -> bool {
     !l.paused && l.goals.iter().any(|g| g.id == j.goal_id && !g.paused)
 }
 fn public_input(p: &Plan, j: &Job) -> Value {
-    json!({"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"platform":j.platform})
+    let mut data = json!({"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"platform":j.platform});
+    if p.use_models && !p.campaign_brief.is_empty() {
+        data["campaign_brief"] = json!(p.campaign_brief);
+    }
+    data
 }
 fn local_draft(p: &Plan, platform: &str) -> Draft {
     content::generate(

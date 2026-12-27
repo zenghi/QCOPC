@@ -139,6 +139,7 @@ function accept(data, force=false){
   if(!getGoal())selected=data.goals[0]?.id||'';
   if(changed){
     render();
+    if(sheet.open)checkInvitation();
     const detail=sheet.open&&sheet.querySelector('[data-assignment]');
     if(detail)showAssignment(detail.dataset.assignment,true);
   }
@@ -308,7 +309,7 @@ function dataRows(items){
 function rules(g){
   return section(esc(g.title),'target',`<div class="twocol">
     ${dataRows([['商品',g.product],['受众',g.audience||'未填写'],['卖点',g.selling_points||'未填写'],['经营预算',money(g.budget_cents)],['最低毛利率',g.margin_pct+'%']])}
-    ${dataRows([['生成方式',g.use_models?'优先调用模型':'本地模板'],['对外发布',g.auto_publish?'已授权实发':'关闭'],['首条排期',clock(g.start_at||g.created_at)],['渠道间隔',g.interval_min?g.interval_min+' 分钟':'同时'],['宣发平台',g.platforms.join('、')]])}
+    ${dataRows([['文案生成',g.node_copy?'节点 AI':g.use_models?'优先调用模型':'本地模板'],['宣发重点',g.campaign_brief||'未填写'],['对外发布',g.auto_publish?'已授权实发':'关闭'],['首条排期',clock(g.start_at||g.created_at)],['渠道间隔',g.interval_min?g.interval_min+' 分钟':'同时'],['宣发平台',g.platforms.join('、')]])}
     </div><p class="hint">当前目标的授权和价格在创建时锁定。要变更条件，可沿用资料新建目标。经营预算仅用于记录，工作台不会购买广告。</p>
     <div class="actions">${btn('clone','沿用资料新建','btn primary','copy',g.id)}${goalPause(g)}</div>`)+
     section('自动处理范围','shield',`<div class="notes"><p>模型仅接收公开商品资料。未开启模型时使用本地文案模板。内容经规则检查后交付，无法修复的任务保留在待处理列表。</p>
@@ -482,14 +483,36 @@ function field(name,label,value='',params='',wide=false){
 function amount(name,label,value,limit=1000000,step='0.01',min=0){
   return field(name,label,value,`type="number" step="${step}" min="${min}" max="${limit}" required inputmode="${step==='1'?'numeric':'decimal'}"`);
 }
-function createForm(g={}){
+function campaignPicker(){
+  if(!snapshot.goals.length)return '';
+  return `<div class="campaignReuse">
+    <select aria-label="选择要沿用的商品">${snapshot.goals.map(g=>
+      `<option value="${esc(g.id)}" ${selected===g.id?'selected':''}>${esc(g.product)} · ${esc(g.title)}</option>`).join('')}</select>
+    ${btn('reuseCampaign','沿用商品','subbtn','power')}
+  </div>`;
+}
+function showCampaignReview(form){
+  const data=new FormData(form);
+  const text=data.has('node_copy')?'节点 AI 文案':data.has('use_models')?'主机模型':'主机模板';
+  const creative=data.get('creative')||'';
+  const asset=(creative.startsWith('ai_')?'AI 配图 · ':'')+(fleetLabels[creative.replace(/^ai_/,'')]||'仅文案');
+  form.querySelector('.campaignReview').innerHTML=`
+    <b>${esc(data.get('product'))} · ${money(cents(data.get('price')))}</b>
+    <p>可用库存 ${fmt(+data.get('stock')-data.get('reserved'))} 件 · 毛利底线 ${fmt(data.get('margin'))}%</p>
+    <p>${esc(data.getAll('platforms').join('、')||'未选渠道')} · ${+data.get('interval')?'间隔 '+fmt(data.get('interval'))+' 分钟':'同一排期'}</p>
+    <p class="line">${icon('power',16)}${esc(text+' · '+asset)}</p>`;
+}
+function createForm(g={},repeat=false){
   const selectedPlatforms=g.platforms||snapshot.platforms.slice(0,7);
+  const platforms=repeat?[...new Set([...selectedPlatforms,...snapshot.platforms])]:snapshot.platforms;
   const modelOption=snapshot.models.length?`<label class="check"><input type="checkbox" name="use_models">使用已配置模型处理公开商品资料</label>`:'';
-  const publishOption=snapshot.publishable.length?`<p>实发账号 · ${esc(snapshot.publish_target.split('#')[0])} ／ ${esc(snapshot.publishable.join('、'))}</p><label class="check"><input type="checkbox" name="auto_publish" value="${esc(snapshot.publish_target)}">授权以下渠道按排期自动发布</label>`:'';
-  openSheet('新建经营目标',`<form id="create" data-request="${uid()}">
-    <div class="split intro"><span>一次填写，自动派工</span>${btn('example','填入示例','subbtn','power')}</div>
+  const publishOption=snapshot.publishable.length?`<p>实发账号 · ${esc(snapshot.publish_target.split('#')[0])} ／ ${esc(snapshot.publishable.join('、'))}</p><label class="check"><input type="checkbox" name="auto_publish" value="${esc(snapshot.publish_target)}">授权所选渠道按排期自动发布</label>`:'';
+  const brief=field('campaign_brief','本次宣发重点（公开）','','maxlength="200" placeholder="例如 面向通勤人群，突出轻便易携" '+(repeat?'required':''),true);
+  openSheet(repeat?'为已有商品发起宣发':'新建经营目标',`<form id="create" data-request="${uid()}">
+    ${repeat?brief+'<div class="campaignReview"></div><details class="campaignEdit"><summary>编辑商品、库存、渠道、排期和工具</summary>':
+      '<div class="split intro"><span>一次填写，自动派工</span>'+btn('example','填入示例','subbtn','power')+'</div>'+campaignPicker()}
     <div class="formgrid">
-    ${field('title','经营目标',g.title,'maxlength="100" required placeholder="例如 本周推广新品"',true)}
+    ${repeat?'':field('title','经营目标',g.title,'maxlength="100" required placeholder="例如 本周推广新品"',true)+brief}
     ${field('product','商品名称',g.product,'maxlength="80" required')}
     ${field('audience','目标人群',g.audience,'maxlength="150"')}
     <label class="field span">商品卖点<textarea name="selling_points" rows="2" maxlength="1000" placeholder="仅填写已核实的商品信息">${esc(g.selling_points)}</textarea></label>
@@ -505,29 +528,41 @@ function createForm(g={}){
       ${amount('offer','出价（元，0 代表未出价）',g.offer_cents/100||0)}
     </div></details>
     <div class="split"><h3>宣发渠道</h3>${btn('all','全选或清空','subbtn')}</div>
-    <div class="platforms">${snapshot.platforms.map(p=>`<label><input type="checkbox" name="platforms" value="${esc(p)}" ${selectedPlatforms.includes(p)?'checked':''}>${esc(p)}</label>`).join('')}</div>
+    <div class="platforms">${platforms.map(p=>`<label><input type="checkbox" name="platforms" value="${esc(p)}" ${selectedPlatforms.includes(p)?'checked':''}>${esc(p)}</label>`).join('')}</div>
     <div class="formgrid">
       ${field('start','首条排期（默认现在）','','type="datetime-local" max="2099-12-31T23:59"')}
       ${amount('interval','渠道间隔（分钟）',g.interval_min??60,10080,'1')}
     </div>
-    ${modelOption}${fleetChoices()}${publishOption}
-    <p class="hint">${snapshot.paused?'当前全局暂停，创建后等待恢复。':''}默认只生成文案和素材建议，不向外发布。公开商品资料可分配给已接入的执行设备。排期按此设备时区填写。</p>
+    ${modelOption}${fleetChoices()}
+    ${repeat?'</details>':''}${publishOption}
+    <p class="hint">${snapshot.paused?'当前全局暂停，创建后等待恢复。':''}${repeat?'请核对沿用的资料和库存。':''}默认仅交付内容。公开商品资料和宣发重点可发给已授权的设备与模型，外部 AI 可能计费。模板按商品资料生成。</p>
     <button class="btn primary block" type="submit">${icon('play',17)}创建并派工</button>
     </form>`,true);
+  if(repeat){
+    const form=sheet.querySelector('#create');
+    smartTools(form);
+    showCampaignReview(form);
+    form.querySelector('.campaignEdit').addEventListener('toggle',()=>showCampaignReview(form));
+    form.elements.campaign_brief.focus();
+  }
 }
 async function submitGoal(form){
   const data=new FormData(form);
+  const brief=data.get('campaign_brief').trim();
+  if(!data.has('title')&&!brief)return warn('请填写本次宣发重点。');
   const config={
-    title:data.get('title').trim(),product:data.get('product').trim(),audience:data.get('audience').trim(),selling_points:data.get('selling_points').trim(),
+    title:data.has('title')?data.get('title').trim():Array.from(brief).slice(0,100).join(''),
+    product:data.get('product').trim(),audience:data.get('audience').trim(),selling_points:data.get('selling_points').trim(),
     price_cents:cents(data.get('price')),cost_cents:cents(data.get('cost')),stock:+data.get('stock'),reserved:+data.get('reserved'),
     qty:+data.get('qty'),offer_cents:cents(data.get('offer')),margin_pct:+data.get('margin'),budget_cents:cents(data.get('budget')),
     platforms:data.getAll('platforms'),start_at:data.get('start')?Math.floor(new Date(data.get('start')).getTime()/1000):0,
     node_copy:data.has('node_copy'),creative:data.get('creative')||'',interval_min:+data.get('interval'),auto_publish:data.has('auto_publish'),use_models:data.has('use_models'),request_id:form.dataset.request
   };
+  if(brief)config.campaign_brief=brief;
   if(!config.platforms.length)return warn('请选择至少一个宣发渠道。');
   if(config.reserved>config.stock)return warn('预留量不能大于库存。');
   if(config.auto_publish){
-    if(config.creative&&config.platforms.some(p=>!['Telegram','Mastodon'].includes(p)))return warn('带素材的实发目标仅支持 Telegram 和 Mastodon。');
+    if(config.creative&&!mediaChannels(config.platforms))return warn('带素材的实发目标仅支持 Telegram 和 Mastodon。');
     config.publish_target=data.get('auto_publish');
     if(config.publish_target!==snapshot.publish_target)return warn('账号配置已变更，请重新打开表单。');
     if(config.platforms.some(p=>!snapshot.publishable.includes(p)))return warn('请仅勾选白名单内渠道，或关闭自动发布。');
@@ -633,6 +668,7 @@ document.addEventListener('submit',event=>{
       act('assignments',{title,brief,kind:form.get('kind'),request_id:f.dataset.request},'已加入委派队列');break;
     }
     case 'create':submitGoal(f);break;
+    case 'inviteNode':generateInvite(f);break;
     case 'stock':{
       const stock=+form.get('stock'), reserved=+form.get('reserved');
       if(reserved>stock)return warn('预留量不能大于库存。');
@@ -691,12 +727,18 @@ document.addEventListener('click',event=>{
       break;
     }
     case 'new':createForm();break;
+    case 'reuseCampaign':{
+      const previous=snapshot.goals.find(g=>g.id===el.form.querySelector('.campaignReuse select').value);
+      if(previous)createForm({...previous,qty:0,offer_cents:0,budget_cents:0},true);
+      break;
+    }
     case 'example':createForm(demoGoal());break;
     case 'demo':act('goals',demoGoal(),'示例目标已创建，使用本地模板',true);break;
     case 'clone':createForm(snapshot.goals.find(g=>g.id===id));break;
     case 'all':{
       const boxes=[...sheet.querySelectorAll('[name=platforms]')],value=boxes.some(b=>!b.checked);
-      boxes.forEach(b=>b.checked=value);break;
+      boxes.forEach(b=>b.checked=value);
+      boxes[0]?.dispatchEvent(new Event('change',{bubbles:true}));break;
     }
     case 'pause':act('pause',{paused:!snapshot.paused},snapshot.paused?'调度已恢复':'已暂停新任务，在途操作无法撤回');break;
     case 'toggleGoal':{

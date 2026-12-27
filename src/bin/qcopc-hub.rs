@@ -370,7 +370,11 @@ impl Hub {
                 .into_response());
         }
         let raw = bounded(resp, MAX_JSON, StatusCode::INSUFFICIENT_STORAGE).await?;
-        let value: Value = serde_json::from_slice(&raw).map_err(|_| GATEWAY)?;
+        let mut value: Value = serde_json::from_slice(&raw).map_err(|_| GATEWAY)?;
+        // The tenant gateway never forwards node credentials or invitations.
+        if let Some(fleet) = value.get_mut("fleet").and_then(Value::as_object_mut) {
+            fleet.insert("pairing".into(), Value::Bool(false));
+        }
         if !value.is_object() || has_secret(&value, tenant) {
             return Err(GATEWAY);
         }

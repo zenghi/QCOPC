@@ -26,6 +26,10 @@ def package(target, system, arch, dest):
     if windows:
         files["Start-QCOPC.cmd"] = ROOT / "Start-QCOPC.cmd"
         files["Start-Studio.cmd"] = ROOT / "Start-Studio.cmd"
+        files["Start-Node.cmd"] = ROOT / "Start-Node.cmd"
+    else:
+        files["Start-Node.command"] = ROOT / "Start-Node.command"
+        executables.append("Start-Node.command")
     for path in files.values():
         if not path.is_file() or path.is_symlink():
             raise FileNotFoundError(path)
