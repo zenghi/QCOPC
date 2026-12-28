@@ -1,7 +1,10 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ring::digest::{digest, SHA256};
-use std::{fs, io::Cursor};
+use std::{
+    fs,
+    io::{Cursor, Write},
+};
 
 pub(super) fn encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
@@ -90,11 +93,41 @@ fn decode(cap: &str, b64: &str) -> Validation<Vec<u8>> {
     }
     Ok(data)
 }
+// Only newly created output files are disposable. An input may be shared
+// by several campaigns and is never removed on a failed delivery.
+pub(super) struct PendingOutput {
+    path: PathBuf,
+    key: String,
+    size: usize,
+    hash: String,
+    committed: bool,
+}
+
+impl PendingOutput {
+    pub(super) fn attach(&self, w: &mut Work) {
+        w.asset = self.key.clone();
+        w.size = self.size;
+        w.hash = self.hash.clone();
+    }
+
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        if !self.committed && fs::remove_file(&self.path).is_err() {
+            eprintln!("未能清理未提交的制作文件");
+        }
+    }
+}
+
 impl Fleet {
-    fn save(&self, prefix: &str, bytes: &[u8]) -> Validation<String> {
-        let key = if prefix == "in-" { hash(bytes) } else { id() };
+    fn save_input(&self, bytes: &[u8]) -> Validation<String> {
+        let key = hash(bytes);
         fs::create_dir_all(&self.dir).map_err(|_| "无法打开素材目录")?;
-        fs::write(self.dir.join(format!("{prefix}{key}")), bytes).map_err(|_| "素材保存失败")?;
+        fs::write(self.dir.join(format!("in-{key}")), bytes).map_err(|_| "素材保存失败")?;
         Ok(key)
     }
     fn read(&self, prefix: &str, key: &str, cap: &str) -> Validation<Vec<u8>> {
@@ -122,10 +155,31 @@ impl Fleet {
     pub(super) fn read_asset(&self, key: &str, cap: &str) -> Validation<Vec<u8>> {
         self.read("out-", key, cap)
     }
-    pub(super) fn save_output(&self, cap: &str, b64: &str) -> Validation<(String, usize, String)> {
-        let data = decode(cap, b64)?;
-        let key = self.save("out-", &data)?;
-        Ok((format!("out-{key}"), data.len(), hash(&data)))
+    pub(super) fn save_output(
+        &self,
+        cap: &str,
+        b64: &str,
+    ) -> std::io::Result<Option<PendingOutput>> {
+        // Reject invalid media as a tool failure. An I/O failure belongs
+        // to the coordinator and the same valid bytes can be delivered again.
+        let Ok(data) = decode(cap, b64) else {
+            return Ok(None);
+        };
+        let key = format!("out-{}", id());
+        let path = self.dir.join(&key);
+        fs::create_dir_all(&self.dir)?;
+        let mut file = fs::File::create_new(&path)?;
+        let pending = PendingOutput {
+            path,
+            key,
+            size: data.len(),
+            hash: hash(&data),
+            committed: false,
+        };
+        let saved = file.write_all(&data).and_then(|_| file.sync_data());
+        drop(file);
+        saved?;
+        Ok(Some(pending))
     }
     pub(super) fn verified(&self, w: &Work) -> Validation<Vec<u8>> {
         let data = self.read_asset(w.asset.strip_prefix("out-").ok_or("没有素材")?, &w.cap)?;
@@ -156,7 +210,7 @@ pub(super) async fn upload(State(e): State<Engine>, Json(data): Json<Upload>) ->
             return Err("未配置制作节点".into());
         }
         let raw = decode("poster", &data.data_base64)?;
-        Ok(json!({"id":e.fleet.save("in-",&raw)?}))
+        Ok(json!({"id":e.fleet.save_input(&raw)?}))
     })())
 }
 pub(super) async fn download(State(e): State<Engine>, Path(id): Path<String>) -> Response {

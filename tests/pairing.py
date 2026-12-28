@@ -167,6 +167,19 @@ class Pairing(unittest.TestCase):
                          (2, 1, 1))
         self.assertFalse(self.host.posts)
 
+    def test_same_name_repair_cannot_retrieve_an_old_receipt(self):
+        self.pair()
+        self.call("/goals", smoke.plan(node_copy=True, platforms=["微博"]))
+        task = self.call("/node/claim", dict(capabilities=["copy"], heartbeat=True), "paired")["task"]
+        result = {k: task[k] for k in ("id", "lease", "draft")}
+        self.assertTrue(self.call("/node/finish", result, "paired")["accepted"])
+        self.assertTrue(self.call("/node/finish", result, "paired")["accepted"])
+        self.keys["retired"] = self.keys["paired"]
+        self.call("/fleet/revoke/office", {})
+        self.pair()
+        self.call("/node/finish", result, "retired", 401)
+        self.call("/node/finish", result, "paired", 400)
+
     def test_cannot_downgrade_paired_host_to_unauthenticated_or_reuse_identity(self):
         self.pair()
         fleet.stop(self.host.srv)

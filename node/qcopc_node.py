@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -47,6 +48,10 @@ class Unauthorized(ValueError):
     pass
 
 
+class TemporaryHTTPError(ValueError):
+    pass
+
+
 def post(url, key, data, limit=MB, timeout=20):
     # Use a new connection without environment proxies, redirects or automatic retries.
     u = endpoint(url)
@@ -60,9 +65,14 @@ def post(url, key, data, limit=MB, timeout=20):
         res = con.getresponse()
         if res.status == 401:
             raise Unauthorized
+        if res.status in (408, 502, 503, 504) and res.getheader("Retry-After") is None:
+            raise TemporaryHTTPError("服务暂不可用")
         require(res.status == 200, "服务未接受请求")
         body = res.read(limit + 1)
         require(len(body) <= limit, "服务响应超出限制")
+        # read(n) can return a short body without raising IncompleteRead.
+        if res.length:
+            raise http.client.IncompleteRead(body, res.length)
         return json.loads(body)
     finally:
         con.close()
@@ -411,6 +421,21 @@ def standby_models(tools):
     return {}
 
 
+def deliver(server, token, result, retry):
+    # Only the result endpoint on an opted-in lease is safe to repeat. Reuse
+    # the exact payload even if the server might already have recorded it.
+    delays = (0.5, 1.0) if retry is True else ()
+    for attempt in range(len(delays) + 1):
+        try:
+            return post(server + "/api/node/finish", token, result)
+        except ssl.SSLCertVerificationError:
+            raise
+        except (OSError, http.client.IncompleteRead, TemporaryHTTPError):
+            if attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def run_once(server, token, tools):
     request = {"capabilities": sorted(tools), "tools": labels(tools),
                "heartbeat": True, **standby_models(tools)}
@@ -433,9 +458,8 @@ def run_once(server, token, tools):
         except Exception as error:
             print("本次制作失败", type(error).__name__, flush=True)
             result = {**lease, "failed": True}
-        # Keep the heartbeat active through large uploads. If the response is
-        # lost, never replay the model call or the result.
-        ack = post(server + "/api/node/finish", token, result)
+        # Maintain the heartbeat during uploads and between delivery attempts.
+        ack = deliver(server, token, result, task.get("retry_delivery"))
         require(ack.get("ok") is True, "未收到交接确认")
     finally:
         stop.set()

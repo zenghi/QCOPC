@@ -41,6 +41,10 @@ struct Registration {
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Grant {
+    // One active lease per node. Serialize repeated uploads before decoding
+    // or writing any files, without holding the ledger or blocking peers.
+    #[serde(skip)]
+    delivery_lock: Arc<tokio::sync::Mutex<()>>,
     daily_limit: Option<u32>,
     digest: [u8; 32],
     caps: Vec<String>,
@@ -64,6 +68,10 @@ pub struct Fleet {
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Pool {
+    // Separate from the owner-visible task and score records. Keep only the
+    // last acknowledgment per node, never the lease or the uploaded bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deliveries: BTreeMap<String, DeliveryReceipt>,
     #[serde(default)]
     paired: BTreeMap<String, Grant>,
     tasks: Vec<Work>,
@@ -233,6 +241,7 @@ impl Work {
 }
 impl Pool {
     fn withdraw(&mut self, n: &str) {
+        self.deliveries.remove(n);
         for w in self.tasks.iter_mut().filter(|w| w.node == n && w.running()) {
             w.transition("queued", "节点已撤销，等待重新分配");
             w.attempts = w.attempts.saturating_sub(1);
@@ -334,6 +343,7 @@ impl Fleet {
             pool.grants.insert(
                 r.name,
                 Grant {
+                    delivery_lock: Default::default(),
                     daily_limit: r.daily_limit,
                     digest: pairing::fingerprint(&token),
                     caps: r.capabilities,
@@ -586,6 +596,43 @@ struct Finish {
     #[serde(default)]
     failed: bool,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeliveryReceipt {
+    task: String,
+    fingerprint: [u8; 32],
+    expires: i64,
+    accepted: bool,
+}
+
+impl Finish {
+    fn fingerprint(&self, credential: &[u8; 32]) -> [u8; 32] {
+        use ring::digest::{Context, SHA256};
+        // Normalize the parsed fields, binding this result to both the
+        // lease and the authenticated device. Avoid a second large base64 copy.
+        let mut digest = Context::new(&SHA256);
+        digest.update(credential);
+        let metadata = (
+            &self.id,
+            &self.lease,
+            &self.draft,
+            self.failed,
+            self.data_base64.is_some(),
+        );
+        digest.update(&serde_json::to_vec(&metadata).expect("serializable node result"));
+        if let Some(data) = &self.data_base64 {
+            digest.update(data.as_bytes());
+        }
+        digest.finish().as_ref().try_into().unwrap()
+    }
+}
+
+impl DeliveryReceipt {
+    fn replay(&self, fingerprint: &[u8; 32], t: i64) -> Option<bool> {
+        (self.expires > t && bool::from(self.fingerprint.ct_eq(fingerprint)))
+            .then_some(self.accepted)
+    }
+}
+
 impl Engine {
     fn node_claim(&self, identity: &Identity, c: Claim) -> Validation<Value> {
         let n = &identity.name;
@@ -665,6 +712,12 @@ impl Engine {
             // Reserve once in the same durable write as the lease. Failed,
             // abandoned or revoked work can already have cost money.
             l.fleet.stats.entry(n.into()).or_default().charge(now());
+            // Reassignment fences the previous lease, even if that lease
+            // ended in a rejection whose response went missing.
+            let t = now();
+            l.fleet.deliveries.retain(|node, receipt| {
+                node != n && receipt.task != w.id && receipt.expires > t
+            });
             w.attempts+=1;
             w.transition("running","节点执行中");
             w.node=n.to_string();
@@ -674,6 +727,9 @@ impl Engine {
             if w.cap=="copy" { w.model=c.tools.get("copy").cloned().unwrap_or_default(); }
             let seed=platform.as_ref().map(|channel|content::generate(channel,&p.product,&p.selling_points,&p.audience,p.price_cents));
             let mut task=json!({"id":w.id,"lease":w.lease,"capability":w.cap,"platform":platform,"product":p.product,"selling_points":p.selling_points,"audience":p.audience,"price_cents":p.price_cents,"draft":seed,"ai":p.creative.starts_with("ai_")});
+            if w.heartbeat {
+                task["retry_delivery"] = json!(true);
+            }
             if w.cap=="copy" && !p.campaign_brief.is_empty() {
                 task["campaign_brief"]=json!(p.campaign_brief);
             }
@@ -724,11 +780,28 @@ impl Engine {
             Ok(())
         })
     }
-    fn node_complete(&self, n: &str, r: Finish) -> Validation<bool> {
-        let index = |l: &Ledger| {
+    async fn node_complete(&self, identity: &Identity, r: Finish) -> Validation<bool> {
+        let n = &identity.name;
+        let lock = self.store.read(|l| {
+            identity
+                .verify(&self.fleet, &l.fleet)
+                .map(|g| g.delivery_lock.clone())
+        })?;
+        let _guard = lock.lock().await;
+        let fingerprint = r.fingerprint(&identity.digest);
+        if let Some(accepted) = self.store.read(|l| -> Validation<Option<bool>> {
+            identity.verify(&self.fleet, &l.fleet)?;
+            Ok(l.fleet
+                .deliveries
+                .get(n)
+                .and_then(|ack| ack.replay(&fingerprint, now())))
+        })? {
+            return Ok(accepted);
+        }
+        let index = |l: &Ledger, r: &Finish| {
             l.fleet.tasks.iter().position(|w| {
                 w.id == r.id
-                    && w.node == n
+                    && &w.node == n
                     && w.running()
                     && w.lease == r.lease
                     && w.deadline(self.fleet.live.lock().unwrap().get(n)) > now()
@@ -736,64 +809,91 @@ impl Engine {
         };
         let w = self
             .store
-            .read(|l| index(l).map(|i| l.fleet.tasks[i].clone()))
+            .read(|l| index(l, &r).map(|i| l.fleet.tasks[i].clone()))
             .ok_or("任务执行权已变更")?;
         let asset = if r.failed || w.cap == "copy" {
             None
+        } else if let Some(data) = &r.data_base64 {
+            self.fleet
+                .save_output(&w.cap, data)
+                .map_err(|_| crate::store::WRITE_FAILED)?
         } else {
-            r.data_base64
-                .as_deref()
-                .and_then(|s| self.fleet.save_output(&w.cap, s).ok())
+            None
         };
-        self.store.change(|l| {
-            let i = index(l).ok_or("任务执行权已变更")?;
-            if w.cap == "copy" {
-                let valid = r.draft.as_ref().is_some_and(|d| {
-                    let Some(j) = l.jobs.iter().find(|j| j.id == w.job) else {
-                        return false;
-                    };
-                    let Some(g) = l.goals.iter().find(|g| g.id == w.goal) else {
-                        return false;
-                    };
-                    !r.failed
-                        && j.status == Status::Queued
-                        && d.body.contains(g.plan.product.trim())
-                        && content::inspect(&j.platform, d).is_empty()
-                        && content::inspect_price(d, g.plan.price_cents).is_empty()
-                        && !self.bridges.sensitive(&json!(d))
-                });
-                if !valid {
-                    failure(l, i, "文案未通过验收");
-                    return Ok(false);
-                }
-                let j = l.jobs.iter_mut().find(|j| j.id == w.job).unwrap();
-                j.draft = r.draft;
-                j.model = if w.model.is_empty() {
-                    "节点 AI".into()
-                } else {
-                    w.model.clone()
-                };
-                j.worker = n.into();
-                j.attempts = w.attempts.into();
-                j.transition(Status::Review, "已由文案节点起草，等待复验");
-            } else if let Some((key, size, hash)) = asset {
-                let item = &mut l.fleet.tasks[i];
-                item.asset = key;
-                item.size = size;
-                item.hash = hash;
-            } else {
-                failure(l, i, "制作失败或素材格式不符");
-                return Ok(false);
+        let accepted = self.store.change(|l| {
+            identity.verify(&self.fleet, &l.fleet)?;
+            let i = index(l, &r).ok_or("任务执行权已变更")?;
+            let accepted = self.accept_delivery(l, i, &w, r, asset.as_ref());
+            if w.heartbeat {
+                l.fleet.deliveries.insert(
+                    n.clone(),
+                    DeliveryReceipt {
+                        task: w.id,
+                        fingerprint,
+                        accepted,
+                        expires: now() + MAX_LEASE,
+                    },
+                );
             }
-            l.fleet.tasks[i].transition("done", "已通过节点交付检查");
-            l.fleet
-                .stats
-                .entry(n.into())
-                .or_default()
-                .success(&w.cap, now());
-            l.log(&w.goal, format!("{n} · {} 已交付", label(&w.cap)), "ok");
-            Ok(true)
-        })
+            Ok(accepted)
+        })?;
+        if let Some(output) = asset {
+            output.commit();
+        }
+        Ok(accepted)
+    }
+    fn accept_delivery(
+        &self,
+        l: &mut Ledger,
+        i: usize,
+        w: &Work,
+        r: Finish,
+        asset: Option<&media::PendingOutput>,
+    ) -> bool {
+        let n = &w.node;
+        if w.cap == "copy" {
+            let valid = r.draft.as_ref().is_some_and(|d| {
+                let Some(j) = l.jobs.iter().find(|j| j.id == w.job) else {
+                    return false;
+                };
+                let Some(g) = l.goals.iter().find(|g| g.id == w.goal) else {
+                    return false;
+                };
+                !r.failed
+                    && j.status == Status::Queued
+                    && d.body.contains(g.plan.product.trim())
+                    && content::inspect(&j.platform, d).is_empty()
+                    && content::inspect_price(d, g.plan.price_cents).is_empty()
+                    && !self.bridges.sensitive(&json!(d))
+            });
+            if !valid {
+                failure(l, i, "文案未通过验收");
+                return false;
+            }
+            let j = l.jobs.iter_mut().find(|j| j.id == w.job).unwrap();
+            j.draft = r.draft;
+            j.model = if w.model.is_empty() {
+                "节点 AI".into()
+            } else {
+                w.model.clone()
+            };
+            j.worker = n.clone();
+            j.attempts = w.attempts.into();
+            j.transition(Status::Review, "已由文案节点起草，等待复验");
+        } else if let Some(output) = asset {
+            output.attach(&mut l.fleet.tasks[i]);
+        } else {
+            failure(l, i, "制作失败或素材格式不符");
+            return false;
+        }
+        l.fleet.tasks[i].transition("done", "已通过节点交付检查");
+        l.fleet
+            .stats
+            .entry(n.clone())
+            .or_default()
+            .success(&w.cap, now());
+        l.log(&w.goal, format!("{n} · {} 已交付", label(&w.cap)), "ok");
+        true
     }
 }
 
@@ -852,10 +952,14 @@ async fn finish(
     axum::Extension(identity): axum::Extension<Identity>,
     Json(c): Json<Finish>,
 ) -> Response {
-    response(
-        e.node_complete(&identity.name, c)
-            .map(|accepted| json!({"ok":true,"accepted":accepted})),
-    )
+    match e.node_complete(&identity, c).await {
+        Err(error) if error == crate::store::WRITE_FAILED => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":error})),
+        )
+            .into_response(),
+        result => response(result.map(|accepted| json!({"ok":true,"accepted":accepted}))),
+    }
 }
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -1012,6 +1116,32 @@ pub fn routes() -> Router<Engine> {
 mod tests {
     use super::*;
     #[test]
+    fn delivery_receipts_bind_the_result_lease_and_credential_until_expiry() {
+        let mut result = Finish {
+            id: id(),
+            lease: id(),
+            draft: None,
+            data_base64: Some("one".into()),
+            failed: false,
+        };
+        let key = [42; 32];
+        let receipt = DeliveryReceipt {
+            task: result.id.clone(),
+            fingerprint: result.fingerprint(&key),
+            accepted: true,
+            expires: 500,
+        };
+        assert_eq!(receipt.replay(&result.fingerprint(&key), 499), Some(true));
+        assert_eq!(receipt.replay(&result.fingerprint(&key), 500), None);
+        assert_eq!(receipt.replay(&result.fingerprint(&[0; 32]), 499), None);
+        result.data_base64 = Some("two".into());
+        assert_eq!(receipt.replay(&result.fingerprint(&key), 499), None);
+        result.data_base64 = Some("one".into());
+        result.lease = id();
+        assert_eq!(receipt.replay(&result.fingerprint(&key), 499), None);
+    }
+
+    #[test]
     fn only_the_current_lease_can_extend_the_heartbeat_deadline() {
         let mut task = Work::new("g", "copy", "j", "");
         task.transition("running", "test");
@@ -1077,6 +1207,7 @@ mod tests {
             pool.grants.insert(
                 n.into(),
                 Grant {
+                    delivery_lock: Default::default(),
                     digest: pairing::fingerprint(&id()),
                     caps: both.clone(),
                     daily_limit: None,
@@ -1142,6 +1273,7 @@ mod tests {
             fleet.grants.insert(
                 n.into(),
                 Grant {
+                    delivery_lock: Default::default(),
                     digest: pairing::fingerprint(&id()),
                     caps: caps.clone(),
                     daily_limit: None,

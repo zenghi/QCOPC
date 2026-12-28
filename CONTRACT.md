@@ -39,12 +39,16 @@
 | `POST /api/fleet/revoke/{name}` | 老板发送 `{}`，移除动态配对并收回该设备的在途任务。返回新状态。静态节点仍需从配置移除 |
 | `POST /api/node/claim` | 用设备令牌发送 `{"capabilities":["copy"],"heartbeat":true,"tools":{"copy":"Ollama · qwen3:4b"},"standby_models":["LM Studio · demo"]}`。返回 `{"task":null}` 或任务。主机取授权范围、当前在线能力与本次申请的交集 |
 | `POST /api/node/heartbeat` | 同一节点提交 `{id,lease}`，返回 `{ok:true,expires}`。新版节点每 5 秒续期，断联满 22 秒或总执行时长达 180 秒后不能再续期或提交。未开启心跳的旧版仍使用 180 秒固定期限 |
-| `POST /api/node/finish` | 同一节点提交 `id`、`lease`，另附 `draft`、`data_base64` 或 `failed:true`。返回 `{"ok":true,"accepted":true}` 表示收件并通过节点交付检查。若 `accepted:false`，由主机重新分派或回退，原节点不可重放。最终发布状态另查快照 |
+| `POST /api/node/finish` | 同一节点提交 `id`、`lease`，另附 `draft`、`data_base64` 或 `failed:true`。返回 `{"ok":true,"accepted":true}` 表示收件并通过节点交付检查。若 `accepted:false`，由主机重新分派或回退。收到明确回执后结束本次交付。最终发布状态另查快照 |
 | `POST /api/fleet/nodes/{name}` | 老板发送 `{"enabled":false}` 撤销该设备当前执行权并停用整机，传 true 启用整机。发送 `{"enabled":true,"capability":"copy"}` 仅恢复该设备的文案工具 |
 | `POST /api/fleet/retry/{id}` | 老板发送 `{}` 重新制作受阻素材，原有实发授权仍有效 |
 | `GET /api/fleet/assets/{id}` | 老板按制作任务 ID 读取已校验的成品，返回 PNG 或 MP4 文件 |
 | `GET /api/inbox`、`GET /api/inbox/page/{n}` | 老板查看消息，页号从 0 起。同步用 `POST /api/inbox/sync` 发送 `{}`，回复用 `POST /api/inbox/{id}/reply` 发送 `{"text":"…"}` |
 | `GET /api/inbox/permit` | 本机社交桥使用独立收件箱令牌查询主机自动回复许可，返回 `{"enabled":true}` 或 `{"enabled":false}`。企业前端网关不转发此端点 |
+
+**节点交付回执。** 主机为启用心跳的制作任务返回 `task.retry_delivery:true`。仅该标志为真且传输中断或遇到临时错误时，节点可在同一次派工下原样补传 `POST /api/node/finish`。主机暂时无法保存有效素材或写入账本时返回 HTTP 503，不记为工具验收失败。未收到回执时仍应维持心跳。没有此标志的任务不补传。
+
+主机在同一笔 SQLite 事务中保存验收结果和回执。每台设备只保留最近一次的结果摘要和验收结论。回执自保存起最多 180 秒有效，设备领取下一项任务、原任务重新派发、停用整机或解除配对都会提前使回执失效。只有原设备凭证、原任务及原执行权下的相同内容可以取回同一结论，修改过的内容不能覆盖结果。回执不是新的执行权，也不触发发布。回执不进入老板快照。
 
 接入码有效 600 秒，主机重启后失效。仅允许在可信 HTTPS 根地址或本机回环 HTTP 下将 `根地址#接入码` 粘贴给节点程序。接入码与设备凭证不得放在 URL 查询、日志或业务字段中。企业网关不转发邀请、解除配对和节点 API。
 

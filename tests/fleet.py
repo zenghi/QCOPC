@@ -1,11 +1,14 @@
 """Real process tests of the node and coordinator. No account or public network."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
+from contextlib import closing
 import shutil
 import struct
 import subprocess
@@ -160,6 +163,80 @@ class Fleet(unittest.TestCase):
         self.call("/node/finish",{**old,"lease":b["lease"]},"b",400)
         final=self.wait(lambda s:s["jobs"][-1]["status"]=="ready")
         self.assertEqual(final["jobs"][-1]["worker"],"b")
+
+    def test_concurrent_media_delivery_and_receipt_after_restart(self):
+        self.call("/goals", smoke.plan(platforms=["微博"], creative="poster"))
+        claim = {"capabilities": ["poster"], "heartbeat": True}
+        task = self.call("/node/claim", claim, "studio")["task"]
+        self.assertIs(task["retry_delivery"], True)
+        result = dict(id=task["id"], lease=task["lease"], data_base64=base64.b64encode(png()).decode())
+        accepted = {"ok": True, "accepted": True}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            replies = list(pool.map(lambda _: self.call("/node/finish", result, "studio"), range(6)))
+        self.assertEqual(replies, [accepted] * 6)
+        self.call("/node/finish", result, "a", 400)
+        for change in ({"failed": True}, {"data_base64": "bm90LXBuZw=="}, {"lease": "wrong"}):
+            self.call("/node/finish", {**result, **change}, "studio", 400)
+        stop(self.srv)
+        self.start()
+        self.assertEqual(self.call("/node/finish", result, "studio"), accepted)
+        state = self.call("/state")
+        self.assertNotIn("deliveries", state["fleet"])
+        self.assertNotIn("fingerprint", json.dumps(state["fleet"]))
+        device = next(n for n in state["fleet"]["nodes"] if n["name"] == "studio")
+        self.assertEqual((device["today"], device["score"]["accepted"], device["score"]["failed"]),
+                         (1, 1, 0))
+        self.assertEqual(len(list((self.folder / "assets").glob("out-*"))), 1)
+        self.assertEqual(self.call("/fleet/assets/" + task["id"]), png())
+        self.call("/fleet/nodes/studio", {"enabled": False})
+        self.call("/node/finish", result, "studio", 400)
+        self.assertFalse(self.posts)
+
+    def test_uncommitted_upload_does_not_leave_a_file_or_receipt(self):
+        self.call("/goals", smoke.plan(platforms=["微博"], creative="poster"))
+        task = self.call("/node/claim", {"capabilities": ["poster"], "heartbeat": True}, "studio")["task"]
+        self.call("/pause", {"paused": True})
+        result = dict(id=task["id"], lease=task["lease"], data_base64=base64.b64encode(png()).decode())
+        # An unavailable directory is a coordinator error, not a failed render.
+        assets = self.folder / "assets"
+        assets.write_bytes(b"fixture")
+        self.call("/node/finish", result, "studio", 503)
+        assets.rename(self.folder / "fixture")
+        # Reject the final transaction after the file has been written.
+        with closing(sqlite3.connect(self.folder / "qcopc.sqlite")) as db:
+            db.execute("CREATE TRIGGER refuse_delivery BEFORE UPDATE ON ledger "
+                       "BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+            self.call("/node/finish", result, "studio", 503)
+            db.execute("DROP TRIGGER refuse_delivery")
+        self.assertFalse(list((self.folder / "assets").glob("out-*")))
+        state = self.call("/state")
+        self.assertEqual(state["fleet"]["tasks"][0]["state"], "running")
+        device = next(n for n in state["fleet"]["nodes"] if n["name"] == "studio")
+        self.assertEqual((device["today"], device["score"]["failed"]), (1, 0))
+        self.assertTrue(self.call("/node/finish", result, "studio")["accepted"])
+        self.assertEqual(self.call("/fleet/assets/" + task["id"]), png())
+        self.assertEqual(len(list((self.folder / "assets").glob("out-*"))), 1)
+
+    def test_repeat_rejection_is_not_another_strike_and_reassignment_fences_it(self):
+        self.call("/goals", smoke.plan(node_copy=True, platforms=["微博"]))
+        claim = {"capabilities": ["copy"], "heartbeat": True}
+        task = self.call("/node/claim", claim, "a")["task"]
+        key = {"id": task["id"], "lease": task["lease"]}
+        bad = dict(key, draft={**task["draft"], "body": task["product"] + " ¥1"})
+        for _ in range(3):
+            self.assertEqual(self.call("/node/finish", bad, "a"), {"ok": True, "accepted": False})
+        self.call("/node/finish", dict(key, draft=task["draft"]), "a", 400)
+        device = next(n for n in self.call("/state")["fleet"]["nodes"] if n["name"] == "a")
+        self.assertEqual((device["today"], device["score"]["failed"]), (1, 1))
+        self.assertFalse(device["score"]["tools"]["copy"]["cooling"])
+        replacement = self.call("/node/claim", claim, "b")["task"]
+        self.assertEqual(replacement["id"], task["id"])
+        self.call("/node/finish", bad, "a", 400)
+        self.call("/node/finish", dict(id=task["id"], lease=replacement["lease"],
+                                       draft=replacement["draft"]), "b")
+        state = self.wait(lambda s: s["jobs"][-1]["status"] == "ready")
+        self.assertEqual(state["jobs"][-1]["worker"], "b")
+        self.assertEqual(state["fleet"]["tasks"][0]["attempts"], 2)
 
     def test_suspension_review_and_fallback(self):
         self.call('/pause',{"paused":True})

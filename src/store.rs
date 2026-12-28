@@ -16,6 +16,7 @@ use std::{
 // The gateway caps a rendered snapshot at 32 MiB. Admission is deliberately
 // stricter: ERP projections, workers and pending results can expand the view.
 const ADMISSION_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const WRITE_FAILED: &str = "写入失败，本次变更未生效";
 const FULL: &str =
     "工作台容量不足，本次新增未保存。请联系管理员备份并归档历史数据。已有任务仍可收尾或紧急暂停。";
 
@@ -102,7 +103,7 @@ impl Store {
             return Err(FULL.into());
         }
         guard.0.execute("INSERT INTO ledger VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])
-        .map_err(|err|{eprintln!("SQLite write failed: {err}");"写入失败，本次变更未生效"})?;
+        .map_err(|err|{eprintln!("SQLite write failed: {err}");WRITE_FAILED})?;
         guard.1 = next;
         Ok(result)
     }

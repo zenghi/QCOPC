@@ -4,6 +4,7 @@ Build qcopc and run python3 tests/paired_flow.py with Playwright and Chromium.
 This deliberately waits for a real worker lease to expire and another to renew.
 """
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,9 @@ from playwright.sync_api import expect, sync_playwright
 import fleet
 import smoke
 
+sys.path.insert(0, str(smoke.ROOT / "node"))
+import qcopc_node as node
+
 BRIEF = "面向通勤人群，突出两种配色"
 
 
@@ -31,6 +35,54 @@ class SlowModel(fleet.Mock):
 
 
 class PairedFlow(unittest.TestCase):
+    def test_single_generation_across_lost_upload_and_ack(self):
+        host = fleet.Fleet()
+        host.bridge_env = {"QCO_NODES": "[]"}
+        self.addCleanup(host.doCleanups)
+        host.setUp()
+        host.keys["invite"] = host.call("/fleet/invite", dict(
+            name="writer", capabilities=["copy"], daily_limit=1))["code"]
+        host.keys["writer"] = host.call("/node/join", {}, "invite")["token"]
+        host.call("/goals", smoke.plan(node_copy=True, platforms=["Telegram"],
+                                        auto_publish=True, publish_target=host.target))
+        tool = node.Tool("Local writer", host.tools + "/text", "demo", host.keys["tool"])
+        send = node.post
+        uploads, receipts, claims = [], [], []
+
+        def unreliable(url, key, body, *args, **kwargs):
+            if url == host.server + "/api/node/finish":
+                uploads.append(json.dumps(body, ensure_ascii=False))
+                if len(uploads) == 1:
+                    raise ConnectionResetError("upload interrupted before reaching the host")
+                ack = send(url, key, body, *args, **kwargs)
+                receipts.append(ack)
+                if len(uploads) == 2:
+                    # The publication can complete before the worker realizes
+                    # its receipt is missing. A retry must not reopen the job.
+                    host.wait(lambda s: s["jobs"][-1]["status"] == "published")
+                    raise ConnectionResetError("host committed but response was lost")
+                return ack
+            self.assertIn(url, (host.server + "/api/node/claim", host.server + "/api/node/heartbeat",
+                                tool.url))
+            reply = send(url, key, body, *args, **kwargs)
+            if url.endswith("/claim"):
+                claims.append(reply["task"]["id"])
+            return reply
+
+        with patch.dict(os.environ, host.env, clear=True), patch.object(node, "post", unreliable):
+            self.assertTrue(node.run_once(host.server, host.keys["writer"], {"copy": tool}))
+        state = host.call("/state")
+        task, = state["fleet"]["tasks"]
+        writer, = state["fleet"]["nodes"]
+        self.assertEqual(claims, [task["id"]])
+        self.assertEqual((len(uploads), len(set(uploads))), (3, 1))
+        self.assertEqual(receipts, [{"ok": True, "accepted": True}] * 2)
+        self.assertEqual((task["state"], task["attempts"], writer["today"]), ("done", 1, 1))
+        self.assertEqual((writer["score"]["accepted"], writer["score"]["failed"]), (1, 0))
+        self.assertEqual((len(host.prompts), len(host.posts)), (1, 1))
+        job = state["jobs"][-1]
+        self.assertEqual((job["status"], job["receipt"]), ("published", "test-msg-1"))
+
     def phone_goal(self, host, page):
         def confirm(dialog):
             if dialog.type == "confirm" and "Telegram" in dialog.message and "opctest" in dialog.message:

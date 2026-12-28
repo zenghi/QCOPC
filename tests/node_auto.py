@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import ssl
 import stat
 import subprocess
 import sys
@@ -36,7 +37,8 @@ class Service(BaseHTTPRequestHandler):
 
     def do_POST(self):
         test = self.server.test
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
         auth = self.headers.get("Authorization")
         test.requests.append((self.path, auth, body))
         if self.path == "/api/node/join" and auth == "Bearer " + test.code:
@@ -46,6 +48,26 @@ class Service(BaseHTTPRequestHandler):
         if self.path == "/v1/chat/completions":
             response = dict(message=dict(content=json.dumps(test.work["draft"])))
             return self.reply(dict(choices=[response]))
+        if self.path == "/api/node/finish":
+            test.deliveries.append(raw)
+            if test.faults:
+                fault = test.faults.pop(0)
+                if fault == "drop":
+                    self.close_connection = True
+                    return
+                if fault == "partial":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "12")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":tr')
+                    self.close_connection = True
+                    return
+                if fault == "retry-later":
+                    self.send_response(503)
+                    self.send_header("Retry-After", "60")
+                    self.end_headers()
+                    return
+                return self.reply({}, fault)
         if self.path in ("/api/node/heartbeat", "/api/node/finish"):
             return self.reply(dict(ok=True))
         self.reply({}, 401)
@@ -57,6 +79,7 @@ class Node(unittest.TestCase):
         self.token = "qcn_" + secrets.token_hex(32)
         self.api_key = secrets.token_hex(32)
         self.catalog, self.requests, self.work = {}, [], None
+        self.deliveries, self.faults = [], []
         fixture = ThreadingHTTPServer(("127.0.0.1", 0), Service)
         fixture.test = self
         threading.Thread(target=fixture.serve_forever, args=(.05,), daemon=True).start()
@@ -188,6 +211,66 @@ class Node(unittest.TestCase):
             self.assertEqual(refreshed["copy"], current)
             catalog[11434]["models"] = []
             self.assertEqual(node.discover({"copy"}, self.token, True, current)["copy"].model, "writer")
+
+    def test_retry_only_the_finished_result_with_its_original_lease(self):
+        self.work = dict(id="task", lease="original", capability="copy", retry_delivery=True,
+                         platform="站点", product="商品", selling_points="特点", audience="受众",
+                         price_cents=1200, draft=dict(title="春季", body="商品介绍", asset="图片", kind="文案"))
+        self.faults = [502, "partial"]
+        tools = {"copy": node.Tool("demo", self.url + "/v1/chat/completions", "local")}
+        with patch.object(node.time, "sleep") as delay:
+            self.assertTrue(node.run_once(self.url, self.token, tools))
+        self.assertEqual([path for path, _, _ in self.requests],
+                         ["/api/node/claim", "/v1/chat/completions"] + ["/api/node/finish"] * 3)
+        self.assertEqual([c.args[0] for c in delay.call_args_list], [0.5, 1.0])
+        self.assertEqual(len(set(self.deliveries)), 1)
+        self.assertEqual(json.loads(self.deliveries[0]),
+                         dict(id="task", lease="original", draft=self.work["draft"]))
+
+    def test_delivery_retry_bound_and_non_retryable_errors(self):
+        self.work = dict(id="task", lease="original", capability="video")
+        tools = {"video": node.Tool("video")}
+        for flag, faults, exception, attempts in [
+            (True, ["drop", 503, 504], ValueError, 3),
+            (False, [502], ValueError, 1), ("true", [502], ValueError, 1),
+            (True, [401], node.Unauthorized, 1), (True, [400], ValueError, 1),
+            (True, [403], ValueError, 1), (True, [429], ValueError, 1),
+            (True, [200], ValueError, 1), (True, ["retry-later"], ValueError, 1),
+        ]:
+            self.work["retry_delivery"] = flag
+            self.deliveries.clear()
+            self.faults = list(faults)
+            render = unittest.mock.Mock(return_value={"data_base64": "video"})
+            with self.subTest(flag=flag, faults=faults), patch.dict(node.TOOLS, video=render), \
+                    patch.object(node.time, "sleep") as delay:
+                with self.assertRaises(exception):
+                    node.run_once(self.url, self.token, tools)
+                render.assert_called_once()
+                self.assertEqual(delay.call_count, attempts - 1)
+                self.assertEqual(len(self.deliveries), attempts)
+                self.assertEqual(len(set(self.deliveries)), 1)
+
+    def test_delivery_requires_ack_before_changing_models(self):
+        task = dict(id="task", lease="lease", capability="copy", retry_delivery=True)
+        main = node.Tool("a", standby=(node.Tool("b"),))
+        for errors, final in [
+            ([TimeoutError(), {"ok": True, "accepted": False}], "b"),
+            ([OSError()] * 3, "a"), ([ssl.SSLCertVerificationError()], "a"),
+        ]:
+            tools = {"copy": main}
+            generate = unittest.mock.Mock(side_effect=ValueError("failed"))
+            with patch.object(node, "post", side_effect=[{"task": task}, *errors]) as send, \
+                    patch.object(node.time, "sleep"), patch.dict(node.TOOLS, copy=generate):
+                if final == "a":
+                    with self.assertRaises(OSError):
+                        node.run_once(self.url, self.token, tools)
+                else:
+                    node.run_once(self.url, self.token, tools)
+                self.assertEqual(send.call_count, 1 + len(errors))
+                self.assertEqual(tools["copy"].label, final)
+                generate.assert_called_once()
+                for request in send.call_args_list[1:]:
+                    self.assertEqual(request.args[2], dict(id="task", lease="lease", failed=True))
 
     def test_rotate_after_acknowledged_failure_only_on_next_lease(self):
         catalog = {11434: dict(models=[{"name": "a"}, {"name": "c"}]),

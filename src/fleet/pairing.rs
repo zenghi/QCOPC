@@ -28,7 +28,7 @@ struct Invite {
 #[derive(Clone)]
 pub(crate) struct Identity {
     pub name: String,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 
 impl Identity {
@@ -174,6 +174,7 @@ impl Fleet {
         // the owner must issue a fresh invitation instead of replaying the old one.
         let offer = offers.remove(&name).unwrap();
         let grant = Grant {
+            delivery_lock: Default::default(),
             digest: fingerprint(&token),
             daily_limit: offer.daily_limit,
             caps: offer.caps,
