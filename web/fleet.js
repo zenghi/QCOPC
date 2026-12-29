@@ -2,6 +2,7 @@
 const fleetLabels={copy:'AI 文案',illustrate:'AI 配图',poster:'商品海报',video:'竖屏短片'};
 const fleetTitle=t=>fleetLabels[t.cap]||t.cap;
 const fleetException=t=>t.state==='blocked'||t.waiting;
+const fleetIssueLabel=t=>t.waiting?'等候节点':'待处理';
 const fleetClosed=t=>t.state==='done'||t.state==='fallback';
 const mediaChannel=p=>['Telegram','Mastodon'].includes(p);
 function canMatchMedia(form){
@@ -99,9 +100,9 @@ function productionRows(rows){
   return rows.map(t=>{
     const goal=snapshot.goals.find(g=>g.id===t.goal);
     const job=snapshot.jobs.find(j=>j.id===t.job);
-    const state=fleetException(t)?stamp(t.waiting?'等候节点':'待处理','amber'):fleetClosed(t)?stamp(t.state==='done'?'已交付':'已回退','mint'):stamp(t.state==='running'?'执行中':'排队','blue');
+    const state=fleetException(t)?stamp(fleetIssueLabel(t),'amber'):fleetClosed(t)?stamp(t.state==='done'?'已交付':'已回退','mint'):stamp(t.state==='running'?'执行中':'排队','blue');
     const control=t.asset?btn('previewAsset','查看素材','btn small','media',t.id):t.state==='blocked'?btn('retryAsset','重试','btn small','play',t.id):'';
-    return '<div class="fleetRow"><div><b>'+esc(fleetTitle(t))+(job?' · '+esc(job.platform):'')+'</b><p>'+esc(goal?.title)+'　'+esc(t.detail)+'</p></div><div class="fleetSide"><small>'+esc(t.node||'待分配')+'</small>'+state+control+'</div></div>';
+    return '<div class="fleetRow" data-id="'+esc(t.id)+'"><div><b>'+esc(fleetTitle(t))+(job?' · '+esc(job.platform):'')+'</b><p>'+esc(goal?.title)+'　'+esc(t.detail)+'</p></div><div class="fleetSide"><small>'+esc(t.node||'待分配')+'</small>'+state+control+'</div></div>';
   }).join('');
 }
 function productionPanel(g){

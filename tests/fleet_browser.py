@@ -283,6 +283,63 @@ def check_repeat_campaign(case, page):
     print("Repeat campaign passed: mobile brief, automatic eligible tools, no old image or publish grant.")
 
 
+def check_daily_download(case, page):
+    # Feed the same anonymous fixture to every poll. Only the snapshot is
+    # mocked: exercise the embedded UI and read back the actual download.
+    state = case.call("/state")
+    state.update(goals=[fleet.smoke.plan(id="g1", title="春季上新"),
+                        fleet.smoke.plan(id="g2", title="夏季预告")], events=[])
+    page.route("**/api/state", lambda route: route.fulfill(json=state))
+    page.set_viewport_size({"width": 390, "height": 844})
+    entries = {
+        "poster-1": ["春季上新", "商品海报", "待处理", "图片校验失败"],
+        "copy-2": ["夏季预告", "AI 文案", "微博", "等候节点", "尚无可用设备"],
+        "stock-1": ["春季上新", "库存核对", "可用库存不足"],
+        "work-2": ["调研", "整理反馈", "缺少资料"],
+    }
+    for scenario, expected in [
+        ("blocked", ["poster-1"]), ("waiting", ["copy-2"]),
+        ("mixed", list(entries)), ("resolved", []),
+    ]:
+        state["jobs"] = [
+            dict(id="stock-1", goal_id="g1", kind="inventory", detail="可用库存不足",
+                 status="blocked" if "stock-1" in expected else "done"),
+            dict(id="post-2", goal_id="g2", kind="content", platform="微博", status="ready"),
+        ]
+        state["assignments"] = [
+            dict(id="work-2", title="整理反馈", kind="调研", detail="缺少资料",
+                 stage="blocked" if "work-2" in expected else "done")
+        ]
+        state["fleet"]["tasks"] = [
+            dict(id="poster-1", goal="g1", cap="poster", detail="图片校验失败",
+                 state="blocked" if "poster-1" in expected else "done"),
+            dict(id="copy-2", goal="g2", cap="copy", job="post-2", detail="尚无可用设备",
+                 state="queued" if "copy-2" in expected else "fallback", waiting="copy-2" in expected),
+        ]
+        page.goto(f"{case.server}/?case={scenario}#home")
+        expect(page.locator(".hero .metrics > div").last).to_have_text(f"待处理{len(expected)}项")
+        alerts = page.locator('[data-action="alerts"]')
+        if expected:
+            alerts.click()
+            rows = page.locator('#sheet .jobrow, #sheet [data-action="work"], #sheet .fleetRow')
+            expect(rows).to_have_count(len(expected))
+            for key in expected:
+                row = page.locator(f'#sheet [data-id="{key}"]').first
+                for part in entries[key]:
+                    expect(row).to_contain_text(part)
+            page.locator('#sheet [data-action="close"]').click()
+        else:
+            expect(alerts).to_have_count(0)
+        page.goto(case.server + "/#desk")
+        with page.expect_download() as download:
+            page.locator('[data-action="daily"]').click()
+        text = download.value.path().read_text(encoding="utf-8-sig")
+        issues = text.split("\n待处理事项\n", 1)[1].split("\n\n今日经营记录", 1)[0].splitlines()
+        wanted = [" · ".join(entries[key]) + f" [{key}]" for key in expected]
+        assert sorted(issues) == sorted(wanted or ["无"]), (scenario, issues)
+    print("Daily downloads matched dashboard and exception list: 1, 1, 4, 0.")
+
+
 def main():
     case = fleet.Fleet()
     try:
@@ -303,6 +360,7 @@ def main():
                 fleet.stop(studio_worker)
                 check_tool_recovery(case, page)
                 check_repeat_campaign(case, page)
+                check_daily_download(case, page)
             finally:
                 browser.close()
     finally:

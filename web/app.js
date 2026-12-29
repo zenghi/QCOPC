@@ -262,14 +262,20 @@ function goalRows(limit){
       <span class="sub">完成 ${done} / ${total}</span>${state}${icon('right',16)}</button>`;
   }).join('')+'</div>';
 }
+// The home count, drill-down and downloaded report share the same selection.
+function pendingItems(){
+  const jobs=snapshot.jobs.filter(alertJob);
+  const work=snapshot.assignments.filter(a=>a.stage==='blocked');
+  const production=snapshot.fleet.tasks.filter(fleetException);
+  return {jobs,work,production,total:jobs.length+work.length+production.length};
+}
 function home(g,jobs,events){
   const all=snapshot.goals, overview=all.length>1;
   const paused=new Set(all.filter(goal=>goal.paused).map(goal=>goal.id));
-  const alerts=snapshot.jobs.filter(alertJob);
   const active=snapshot.jobs.filter(j=>!finished(j)&&!alertJob(j));
   const work=workCounts();
   const production=snapshot.fleet.tasks, making=production.filter(t=>!fleetClosed(t)&&!fleetException(t));
-  const priority=work.pending+alerts.length+production.filter(fleetException).length;
+  const priority=pendingItems().total;
   const hasWork=snapshot.assignments.length>0, busy=making.some(t=>!paused.has(t.goal))||active.some(j=>!paused.has(j.goal_id))||work.active>0;
   const waiting=snapshot.paused||work.paused||active.some(j=>paused.has(j.goal_id));
   const headline=offline?'正在恢复连接':!g&&!hasWork?'把目标交给 AI 团队':snapshot.paused?'全部任务已暂停':priority?priority+' 项需要你处理':busy?'任务正在自主推进':waiting?'任务等待恢复':!hasWork&&paused.size===all.length?'目标已暂停':'目前无需你处理';
@@ -460,8 +466,11 @@ function dailyReport(){
   const today=s=>new Date(s*1000).toDateString()===now.toDateString();
   const c=workCounts(),g=snapshot.goals;
   const names=new Map(g.map(v=>[v.id,v.title]));
-  const issues=snapshot.jobs.filter(alertJob).map(j=>[names.get(j.goal_id),taskName(j),j.detail].join(' · '));
-  for(const a of snapshot.assignments.filter(a=>a.stage==='blocked'))issues.push([a.kind,a.title,a.detail].join(' · '));
+  const pending=pendingItems(), platforms=new Map(snapshot.jobs.map(j=>[j.id,j.platform]));
+  const issue=(item,...fields)=>fields.filter(Boolean).join(' · ').replace(/[\r\n\u2028\u2029]+/g,' ')+' ['+item.id+']';
+  const issues=pending.jobs.map(j=>issue(j,names.get(j.goal_id),taskName(j),j.detail));
+  for(const a of pending.work)issues.push(issue(a,a.kind,a.title,a.detail));
+  for(const t of pending.production)issues.push(issue(t,names.get(t.goal),fleetTitle(t),platforms.get(t.job),fleetIssueLabel(t),t.detail));
   const list=snapshot.events.filter(e=>today(e.at)).map(e=>[clock(e.at,false),names.get(e.goal_id),e.message].filter(Boolean).join(' · '));
   const orders=g.filter(v=>v.order);
   const text=[
@@ -835,11 +844,11 @@ document.addEventListener('click',event=>{
     case 'switch':selected=id;jobFilter='all';go('agent');break;
     case 'alerts':{
       const names=new Map(snapshot.goals.map(g=>[g.id,g.title]));
-      const jobs=snapshot.jobs.filter(alertJob).map(j=>({...j,goalTitle:names.get(j.goal_id)}));
-      const work=snapshot.assignments.filter(a=>a.stage==='blocked');
+      const {jobs:pending,work,production}=pendingItems();
+      const jobs=pending.map(j=>({...j,goalTitle:names.get(j.goal_id)}));
       const activities=jobs.length?jobRows(jobs):'';
       const assignments=work.length?'<h3 class="work-heading">通用委派</h3>'+workRows(work):'';
-      openSheet('全部待处理任务',activities+assignments+productionRows(snapshot.fleet.tasks.filter(fleetException)),true);break;
+      openSheet('全部待处理任务',activities+assignments+productionRows(production),true);break;
     }
     case 'job':jobSheet(id);break;
     case 'stock':editStock(id);break;
