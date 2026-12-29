@@ -344,6 +344,17 @@ impl Connectors {
         Some(self.client.get(url).timeout(Duration::from_secs(5)))
     }
 
+    // Fixed path on the configured local simulator only. The original POST
+    // credential, contents and any URL supplied by the peer stay out of GET.
+    pub(crate) fn simulation_receipt(&self, job: &str) -> Option<reqwest::RequestBuilder> {
+        if !self.is_local_rehearsal() || uuid::Uuid::parse_str(job).ok()?.to_string() != job {
+            return None;
+        }
+        let mut url = self.publisher.as_ref()?.url.clone();
+        url.set_path(&format!("/sim/receipts/{job}"));
+        Some(self.client.get(url).timeout(Duration::from_secs(3)))
+    }
+
     /// Bind the owner's consent to a named account profile and the bridge URL.
     /// The address itself must not enter the owner API or the ledger.
     pub fn publish_target(&self, account: &str) -> Result<String> {
@@ -563,6 +574,11 @@ impl Connectors {
     }
 }
 
+pub(crate) enum PublishFailure {
+    Interrupted,
+    Rejected(String),
+}
+
 pub(crate) struct PreparedPost<'a> {
     request: reqwest::RequestBuilder,
     bridges: &'a Connectors,
@@ -579,22 +595,30 @@ impl PreparedPost<'_> {
     pub(crate) async fn send_simulation(
         self,
         permitted: impl FnOnce() -> bool,
-    ) -> Result<String, String> {
+    ) -> Result<Vec<u8>, PublishFailure> {
+        use PublishFailure::{Interrupted, Rejected};
         if !self.bridges.is_local_rehearsal() {
-            return Err("模拟发布桥未隔离，未发送".into());
+            return Err(Rejected("模拟发布桥未隔离，未发送".into()));
         }
         let replay = self.request.try_clone();
         let response = match self.request.send().await {
             Ok(response) => response,
             Err(_) => {
-                let replay = replay.ok_or(UNKNOWN)?;
+                let replay = replay.ok_or(Interrupted)?;
                 if !permitted() {
-                    return Err(UNKNOWN.into());
+                    return Err(Interrupted);
                 }
-                replay.send().await.map_err(|_| UNKNOWN)?
+                replay.send().await.map_err(|_| Interrupted)?
             }
         };
-        Self::receipt(self.bridges, response).await
+        if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
+            return Err(Rejected(UNKNOWN.into()));
+        }
+        // The simulator returns the original journal entry, including the
+        // timestamp and payload digest. Validate it exactly as a later GET.
+        read_body(response)
+            .await
+            .ok_or_else(|| Rejected(UNKNOWN.into()))
     }
 
     async fn receipt(bridges: &Connectors, response: Response) -> Result<String, String> {

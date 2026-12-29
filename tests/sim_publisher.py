@@ -1,5 +1,6 @@
 """Loopback-only publishing fixture. The committed post is also its receipt."""
 from contextlib import closing
+import hashlib
 import json
 import re
 import sqlite3
@@ -44,7 +45,9 @@ class Publisher:
             original, receipt = db.execute("SELECT payload, receipt FROM posts WHERE job=?", (key,)).fetchone()
             if original != payload or receipt != post["source"]:
                 return 409, None
-        return 200, {"published": True, "receipt_id": receipt}
+        # A late response or idempotent replay must not move the start
+        # of the attribution window. Both endpoints use the committed row.
+        return 200, self.receipt(key)
 
     def lookup(self, source):
         with closing(sqlite3.connect(self.path)) as db:
@@ -54,6 +57,21 @@ class Publisher:
             if self.valid(row[0], post) and post["source"] == source:
                 return post
         return None
+
+    def receipt(self, key):
+        # Return only evidence from the original committed row. This path
+        # cannot create a post, issue a buyer intent or accept replacement text.
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT posted,payload,receipt FROM posts WHERE job=?", (key,)).fetchone()
+        if not row:
+            return None
+        posted, payload, receipt = row
+        post = json.loads(payload)
+        if not self.valid(key, post) or receipt != post["source"]:
+            return None
+        canonical = json.dumps(post, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        return dict(published=True, receipt_id=receipt, job_id=key, published_at=int(posted),
+                    payload_sha256=hashlib.sha256(canonical).hexdigest())
 
     def posts(self):
         with closing(sqlite3.connect(self.path)) as db:

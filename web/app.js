@@ -162,6 +162,7 @@ function accept(data, force=false){
   if(changed){
     render();
     if(sheet.open)checkInvitation();
+    if(sheet.open)refreshSimReceipt();
     const detail=sheet.open&&sheet.querySelector('[data-assignment]');
     if(detail)showAssignment(detail.dataset.assignment,true);
   }
@@ -679,13 +680,50 @@ async function submitGoal(form){
   }
   act('goals',config,'目标已创建，任务已入队',true);
 }
+function simReceiptRows(j){
+  if(!snapshot.referral_simulation)return [];
+  const when=t=>localDateTime(t).replace('T',' ');
+  if(j.status==='published'&&j.sim_published_at){
+    return [['回执核对','已只读核实'],['原始发布时间',when(j.sim_published_at)]];
+  }
+  if(j.status!=='unknown')return [];
+  const check=j.receipt_check;
+  if(!check)return [['回执核对','仅采信模拟发布桥，无法手工登记']];
+  const labels={pending:'自动核对中',paused:'已暂停',expired:'授权已截止',target_changed:'发布目标已变更',stopped:'已停止查询'};
+  const rows=[['只读核对',labels[check.status]||'待核实'],['查询次数',check.attempts+' / '+check.limit]];
+  if(check.status==='pending'&&check.retry_at&&check.attempts<check.limit){
+    rows.push(['下次查询',when(check.retry_at)]);
+  }
+  return rows;
+}
+function jobFacts(j,goal){
+  const rows=[['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)]];
+  if(j.kind==='content')rows.push(['交付方式',deliveryMode(goal,j.platform)]);
+  if(j.draft&&j.due_at)rows.push([goal.auto_publish?'排期':'建议排期',clock(j.due_at)]);
+  if(liveChannels(goal).includes(j.platform))rows.push(...cutoffRows(goal));
+  rows.push(...simReceiptRows(j));
+  if(j.receipt)rows.push(['回执',j.receipt]);
+  return `<div class="split"><b>${esc(goal.title)}</b>${statusTag(j)}</div>
+    <p class="hint">${esc(j.detail)}</p>${dataRows(rows)}`;
+}
+// Only the read-only portion of a simulated publication follows polling.
+// Do not rebuild a draft or a normal owner's receipt form while they type.
+function refreshSimReceipt(){
+  const facts=sheet.querySelector('[data-sim-job]');
+  if(!facts&&!(snapshot.referral_simulation&&sheet.querySelector('#resolve')))return;
+  const j=facts&&snapshot.referral_simulation&&snapshot.jobs.find(t=>t.id===facts.dataset.simJob);
+  const goal=j&&snapshot.goals.find(g=>g.id===j.goal_id&&g.id===facts.dataset.goal);
+  if(!goal){sheet.close();sheet.replaceChildren();return}
+  const html=jobFacts(j,goal);
+  if(facts.innerHTML!==html)facts.innerHTML=html;
+}
 function jobSheet(id){
   const j=snapshot.jobs.find(t=>t.id===id);
   if(!j)return;
   const goal=snapshot.goals.find(g=>g.id===j.goal_id);
   const draft=j.draft;
   const editable=!!draft&&['blocked','ready'].includes(j.status);
-  const receipt=j.status==='unknown'?`<form id="resolve" data-id="${esc(id)}"><p class="warning">请先到平台核对。结果未知时不会自动重发。仅在确认已发布后登记回执。</p>
+  const receipt=j.status==='unknown'&&!snapshot.referral_simulation?`<form id="resolve" data-id="${esc(id)}"><p class="warning">请先到平台核对。结果未知时不会自动重发。仅在确认已发布后登记回执。</p>
     ${field('receipt','已核对的平台回执编号','','required maxlength="180"')}
     <button type="submit" class="btn block">确认已发布并登记回执</button></form>`:'';
   const box=draft?`<form id="draft" data-id="${esc(id)}">
@@ -696,9 +734,9 @@ function jobSheet(id){
     <label class="field">素材要求<textarea name="asset" rows="3" required>${esc(draft.asset)}</textarea></label></fieldset>
     <div class="actions">${btn('copy','复制标题与正文','btn','copy')}
       ${editable?'<button type="submit" class="btn primary">保存并复验</button>':''}</div></form>`:'';
-  openSheet(taskName(j),`<div class="split"><b>${esc(goal?.title)}</b>${statusTag(j)}</div>
-    <p class="hint">${esc(j.detail)}</p>
-    ${dataRows([['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)],...(j.kind==='content'?[['交付方式',deliveryMode(goal,j.platform)]]:[]),...(draft&&j.due_at?[[goal.auto_publish?'排期':'建议排期',clock(j.due_at)]]:[]),...(liveChannels(goal).includes(j.platform)?cutoffRows(goal):[]),...(j.receipt?[['回执',j.receipt]]:[])])}
+  const watch=snapshot.referral_simulation&&['publishing','unknown','published'].includes(j.status);
+  const facts=jobFacts(j,goal);
+  openSheet(taskName(j),`${watch?`<div data-sim-job="${esc(id)}" data-goal="${esc(goal.id)}" aria-live="polite">${facts}</div>`:facts}
     ${receipt}${box}${!goal.order&&j.kind!=='content'?btn('stock','更新库存','btn block primary','box',goal.id):!draft&&alertJob(j)?btn('clone','沿用资料新建目标','btn block','copy',goal.id):''}`);
 }
 function editStock(id){
@@ -780,6 +818,7 @@ document.addEventListener('submit',event=>{
       act('jobs/'+idPath(job.id)+'/draft',Object.fromEntries(form.entries()),'已提交复验');break;
     }
     case 'resolve':
+      if(snapshot.referral_simulation)return;
       if(confirm('确认平台已成功发布，且回执属于这项任务？'))act('jobs/'+idPath(f.dataset.id)+'/resolve',{receipt:form.get('receipt').trim()},'回执已登记');break;
   }
 });

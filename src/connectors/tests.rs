@@ -432,3 +432,23 @@ async fn delegate_validates_character_limits_without_truncation() {
         );
     }
 }
+
+#[test]
+fn receipt_lookup_stays_on_the_simulator_and_omits_publish_credentials() {
+    let key = crate::domain::id();
+    let ordinary = config(None, Some("http://127.0.0.1:8080/publish")).unwrap();
+    assert!(ordinary.simulation_receipt(&key).is_none());
+    let local = config(None, Some("http://127.0.0.1:8081/sim/publish")).unwrap();
+    for invalid in ["", "sim-other", "../publish", "x?other"] {
+        assert!(local.simulation_receipt(invalid).is_none());
+    }
+    let request = local.simulation_receipt(&key).unwrap().build().unwrap();
+    assert_eq!(request.method(), Method::GET);
+    assert_eq!(
+        request.url().as_str(),
+        format!("http://127.0.0.1:8081/sim/receipts/{key}")
+    );
+    assert!(request.body().is_none());
+    assert!(!request.headers().contains_key(AUTHORIZATION));
+    assert!(!request.headers().contains_key("cookie"));
+}

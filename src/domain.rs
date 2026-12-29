@@ -339,6 +339,17 @@ pub enum Status {
     Blocked,
     Unknown,
 }
+/// Only persisted for an unresolved, explicitly simulated publication.
+/// Old or production jobs without a sent record are never probed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SimReceiptCheck {
+    pub sha256: String,
+    pub sent_at: i64,
+    pub expires: i64,
+    pub retry_at: i64,
+    pub attempts: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -354,6 +365,10 @@ pub struct Job {
     pub due_at: i64,
     pub receipt: String,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sim_check: Option<SimReceiptCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sim_published_at: Option<i64>,
     // Lease keys never enter the owner-facing JSON.
     pub lease: String,
     pub expires: i64,
@@ -374,6 +389,8 @@ impl Job {
             due_at: goal.plan.slot_time(goal.created_at, slot),
             receipt: String::new(),
             updated_at: goal.created_at,
+            sim_check: None,
+            sim_published_at: None,
             lease: String::new(),
             expires: 0,
         }

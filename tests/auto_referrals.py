@@ -70,8 +70,17 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
 
     def do_GET(self):
         host = self.server.host
-        if self.headers.get("Authorization"):
+        if self.publisher is not host.publisher:
+            return self.send_error(409)
+        if "Authorization" in self.headers or "Cookie" in self.headers:
             return self.send_error(403)
+        if self.path.startswith("/sim/receipts/"):
+            key = self.path.removeprefix("/sim/receipts/")
+            host.receipt_calls.append(key)
+            proof = self.publisher.receipt(key)
+            if proof is None:
+                return self.send_error(404)
+            return self.reply(proof)
         if self.path == "/Mediapartners/sim-fixture/Actions":
             return self.reply({"@page": "1", "@numpages": "1", "Actions": host.actions})
         prefix, _, source = self.path.rpartition("/")
@@ -151,7 +160,7 @@ class Automatic(unittest.TestCase):
 
     def setUp(self):
         self.keys = {k: secrets.token_hex(32) for k in ("owner", "publisher", "vendor")}
-        self.publish_calls, self.actions = [], []
+        self.publish_calls, self.receipt_calls, self.actions = [], [], []
         self.merchant = None
         self.bad_receipt = None
         mock = self.mock = ThreadingHTTPServer((smoke.HOST, 0), PublisherAndMerchant)
@@ -260,7 +269,8 @@ class Automatic(unittest.TestCase):
         self.assertIn("佣金", post["draft"]["body"])
         self.assertIn(goal["product"], post["draft"]["body"])
         self.assertEqual(self.publisher.lookup(source), post)
-        return source, job["updated_at"]
+        self.assertEqual(job["sim_published_at"], int(when))
+        return source, job["sim_published_at"]
 
     def visit(self, path, data=None, *, status=200):
         conn = http.client.HTTPConnection(smoke.HOST, self.mock.server_port, timeout=5)

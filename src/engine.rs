@@ -1,7 +1,8 @@
 //! Every task has a durable owner, a bounded lease and a next action. Local
 //! reviews are separate from drafting; publication is never a retryable stage.
+mod sim_receipts;
 use crate::{
-    connectors::Connectors,
+    connectors::{Connectors, PublishFailure},
     content::{self, Draft},
     domain::*,
     store::Store,
@@ -81,6 +82,7 @@ impl Ledger {
             .iter()
             .any(|g| g.id == job.goal_id && g.publish_expired);
         let item = owned(self, job)?;
+        item.sim_check = None;
         match job.status {
             Status::Publishing if expired => item.transition(Status::Ready, EXPIRED),
             Status::Publishing => item.transition(Status::Scheduled, reason),
@@ -144,8 +146,14 @@ impl Engine {
             .collect::<Vec<_>>();
         self.store.read(|l|{
             let mut jobs=serde_json::to_value(&l.jobs).expect("serialize jobs");
-            for j in jobs.as_array_mut().unwrap(){
-                let map=j.as_object_mut().unwrap();map.remove("lease");map.remove("expires");
+            for (value, job) in jobs.as_array_mut().unwrap().iter_mut().zip(&l.jobs) {
+                let map = value.as_object_mut().unwrap();
+                map.remove("lease");
+                map.remove("expires");
+                map.remove("sim_check");
+                if let Some(progress) = self.receipt_progress(l, job, t) {
+                    map.insert("receipt_check".into(), progress);
+                }
             }
             json!({"referral_simulation":self.referral_simulation,"paused":l.paused,"platforms":if self.referral_simulation { vec![content::SIM_BLOG] } else {content::PLATFORMS.to_vec()},"models":self.bridges.labels(),
                 "publishable":self.allowed,"publish_target":self.target,"publish_scopes":self.bridges.scopes,"workers":workers,"inbox":crate::inbox::enabled(),"fleet":self.fleet.snapshot(l),"erp":crate::erp::snapshot(l),"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
@@ -297,7 +305,11 @@ impl Engine {
             let mut notes = Vec::new();
             for j in l.jobs.iter_mut().filter(|j| expired(j)) {
                 if j.status == Status::Publishing {
-                    j.transition(Status::Unknown, "未收到明确回执，请核实，禁止自动重发")
+                    if self.referral_simulation && j.sim_check.is_some() {
+                        sim_receipts::interrupted(j);
+                    } else {
+                        j.transition(Status::Unknown, "未收到明确回执，请核实，禁止自动重发")
+                    }
                 } else if j.attempts >= 3 {
                     j.transition(Status::Blocked, "任务多次未完成，已停止重试")
                 } else {
@@ -522,39 +534,63 @@ impl Engine {
                     }
                 }
             }
+            let check = self
+                .referral_simulation
+                .then(|| sim_receipts::prepare(&payload, job.expires));
             let result = match self.bridges.prepare_publish(&job.id, payload) {
                 Ok(post) => {
+                    if let Some(check) = &check {
+                        // A process crash after this point permits only a GET.
+                        self.store.change(|l| {
+                            owned(l, &job)?.sim_check = Some(check.clone());
+                            Ok(())
+                        })?;
+                    }
                     if !self.permit_execution(&job)? {
                         return Ok(());
                     }
-                    if self.referral_simulation {
+                    if let Some(check) = check {
                         // A lost response may already represent a publication.
                         // Never mark this job unsent if permission has lapsed.
                         post.send_simulation(|| self.execution_permitted(&job).0)
                             .await
+                            .and_then(|body| {
+                                sim_receipts::acknowledgement(&job, &check, &body).ok_or_else(
+                                    || {
+                                        PublishFailure::Rejected(
+                                            "模拟回执无法核实原稿与发布时间，停止归因".into(),
+                                        )
+                                    },
+                                )
+                            })
                     } else {
-                        post.send().await
+                        post.send()
+                            .await
+                            .map(|r| (r, None))
+                            .map_err(PublishFailure::Rejected)
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(PublishFailure::Rejected(err)),
             };
             return self.store.change(|l| {
                 let duplicate = result
                     .as_ref()
-                    .is_ok_and(|r| l.jobs.iter().any(|j| &j.receipt == r));
+                    .is_ok_and(|(r, _)| l.jobs.iter().any(|j| &j.receipt == r));
                 let j = owned(l, &job)?;
+                if !matches!(result, Err(PublishFailure::Interrupted)) {
+                    j.sim_check = None;
+                }
                 match result {
-                    Ok(r) if self.referral_simulation && r != format!("sim-{}", job.id) => {
-                        j.transition(Status::Unknown, "模拟发布回执与来源不匹配，停止归因")
-                    }
+                    Err(PublishFailure::Interrupted) => sim_receipts::interrupted(j),
                     Ok(_) if duplicate => {
                         j.transition(Status::Unknown, "回执已用于其他任务，请核实，禁止自动重发")
                     }
-                    Ok(r) => {
+                    Ok((r, published_at)) => {
+                        j.sim_published_at = published_at;
                         j.receipt = r;
                         j.transition(Status::Published, "发布桥已返回成功回执");
                     }
-                    Err(e) => j.transition(Status::Unknown, e),
+                    Err(PublishFailure::Rejected(e)) => j.transition(Status::Unknown, e),
                 }
                 let msg = format!("{} · {}", job.platform, j.detail);
                 let level = if j.status == Status::Published {

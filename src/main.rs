@@ -143,6 +143,7 @@ async fn main() -> Result<()> {
     }
     if demo {
         tokio::spawn(app.clone().run_sim_statements());
+        tokio::spawn(app.clone().run_sim_receipts());
     }
     tokio::spawn(app.clone().run());
     tokio::spawn(app.clone().run_assignments());

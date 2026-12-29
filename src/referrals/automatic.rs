@@ -183,7 +183,10 @@ fn windows(ledger: &Ledger) -> Windows {
         .filter_map(|j| {
             Some((
                 Id(j.receipt.clone()),
-                (j.updated_at, *deadlines.get(&j.goal_id)?),
+                (
+                    j.sim_published_at.unwrap_or(j.updated_at),
+                    *deadlines.get(&j.goal_id)?,
+                ),
             ))
         })
         .collect()
