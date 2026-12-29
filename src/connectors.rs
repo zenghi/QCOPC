@@ -119,7 +119,8 @@ impl Connectors {
     fn configure(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
         // Validate the actual values, not just names. A second environment variable
         // can refer to the same secret. No privileged token belongs in a model header.
-        const RESERVED: [&str; 7] = [
+        const RESERVED: [&str; 8] = [
+            "QCO_SIM_VENDOR_TOKEN",
             "QCO_TOKEN",
             "QCO_ERP_IMPORT_TOKEN",
             "QCO_SOCIAL_INBOX_TOKEN",
@@ -319,6 +320,18 @@ impl Connectors {
     }
     pub fn can_publish(&self) -> bool {
         self.publisher.is_some()
+    }
+
+    pub fn is_local_rehearsal(&self) -> bool {
+        self.models.is_empty()
+            && self.x_bridge.is_none()
+            && self.scopes.is_empty()
+            && self.publisher.as_ref().is_some_and(|ep| {
+                ep.url.scheme() == "http"
+                    && ep.url.host_str() == Some("127.0.0.1")
+                    && ep.url.port().is_some_and(|p| p > 0)
+                    && ep.url.path() == "/sim/publish"
+            })
     }
 
     /// Bind the owner's consent to a named account profile and the bridge URL.

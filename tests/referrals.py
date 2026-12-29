@@ -1,10 +1,12 @@
 """Run the anonymous reconciliation simulation against an isolated QCOPC host."""
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import secrets
 import unittest
 
 import fleet
+import smoke
 
 
 T = 1_700_000_000
@@ -51,6 +53,20 @@ class Referrals(unittest.TestCase):
         fleet.stop(self.host.srv)
         self.host.start()
         self.assertEqual(self.call(READ), expected)
+
+    def test_normal_host_has_no_automatic_simulator(self):
+        state = self.call("/state")
+        self.assertFalse(state["referral_simulation"])
+        self.assertNotIn("模拟博客", state["platforms"])
+        self.call("/goals", smoke.plan(platforms=["模拟博客"]), status=400)
+        for method, route, expected in [("GET", "/api/referrals/auto", 404),
+                                        ("POST", "/api/referrals/events", 401)]:
+            conn = http.client.HTTPConnection("127.0.0.1", self.host.port, timeout=5)
+            try:
+                conn.request(method, route, headers={"Authorization": "Bearer "+self.host.keys["owner"]})
+                self.assertEqual(conn.getresponse().status, expected, route)
+            finally:
+                conn.close()
 
     def test_waiting_for_customer_stays_due_until_evidence_arrives(self):
         reply = answer("A", T + 10)

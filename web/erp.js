@@ -25,6 +25,7 @@ function erpPage(){
     ${kpi('orders','待发货',ready,'单',ready?'erp-good':'')}
     ${kpi('purchases','在途采购',shipping,'单')}</div>
     <div class="toolbar erp-rehearsal">${erpButton('referrals','转介对账演练','','subbtn','wallet')}
+      ${snapshot.referral_simulation===true?erpButton('autoReferrals','自动转介对账 · 模拟','','subbtn','graph'):''}
       <span class="sub">仅模拟，不计入库存或收入</span></div>`;
   const tabs=[['items','库存'],['orders','销售单'],['purchases','采购单'],['movements','流水']];
   const nav=`<div class="erp-tabs" role="group" aria-label="仓储视图">${tabs.map(([tab,label])=>
@@ -117,6 +118,7 @@ document.addEventListener('click',event=>{
   if(!el||changing||!snapshot?.erp)return;
   const {erp:action,code}=el.dataset;
   if(action==='referrals'){openReferrals();return}
+  if(action==='autoReferrals'){if(snapshot.referral_simulation===true)openAutoReferrals();return}
   const {items,purchases,orders}=snapshot.erp;
   const item=items.find(i=>i.sku===code);
   const po=purchases.find(p=>p.id===code);
@@ -213,43 +215,51 @@ function referralExample(){
   ]};
 }
 
+const referralDate=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
+const referralRow=(name,status,body)=>`<article><div class="toolbar"><b>${esc(name)}</b>${status}</div>${body}</article>`;
+function referralAmounts(values){
+  const wide=values.some(([,n])=>money(n).length>10);
+  return `<div class="ref-funds${wide?' ref-wide':''}">${values.map(([label,n])=>`<div>${label}<b${n<0?' class="loss"':''}>${money(n)}</b></div>`).join('')}</div>`;
+}
+function referralReminders(reminders){
+  const pending=reminders.filter(r=>!r.resolved);
+  return `<h3>内部提醒 · 待跟进 ${pending.length} · 已处理 ${reminders.length-pending.length}</h3>
+    ${pending.map(r=>`<p class="erp-warn">${esc(r.id)} · 应于 ${referralDate(r.due_at)} 跟进</p>`).join('')}`;
+}
+function referralContacts(leads,tickets){
+  const decision=l=>{
+    if(!l.answered_at)return '';
+    if(!l.decision_at)return `<p class="erp-warn">等待客户回应 · 执行端负责 · 复查 ${referralDate(l.decision_due_at)}</p>`;
+    return l.declined_proof?`<p>已确认未成交 · ${referralDate(l.decision_at)} · 凭证 ${esc(l.declined_proof)}</p>`:
+      `<p>已关联厂商订单 · ${referralDate(l.decision_at)}</p>`;
+  };
+  return `<h3>匿名咨询 · ${leads.filter(l=>l.qualified).length} / ${leads.length} 有效</h3>
+    ${leads.map(l=>referralRow(l.lead+' · '+l.source,stamp(l.qualified?'有效':'未达条件',l.qualified?'blue':'quiet'),`
+      <p>咨询 ${referralDate(l.at)} · 首次复查 ${referralDate(l.follow_up)}</p>
+      <p>${l.answered_at?(l.answered_at>=l.follow_up?'逾期答复 ':'已答复 ')+referralDate(l.answered_at):'待答复 · 执行端负责'}</p>${decision(l)}`)).join('')}
+    <h3>售后工单 · ${tickets.length} 单</h3>
+    ${tickets.map(t=>referralRow(t.ticket+' · '+t.order,t.closed_at?stamp('已回访','mint'):t.accepted_at?stamp('厂商已接手','blue'):stamp('执行端负责','amber'),`
+      <p>${t.accepted_at?'厂商确认 '+referralDate(t.accepted_at):'等待厂商确认接手'} · 复查 ${referralDate(t.follow_up)}</p>
+      ${t.closed_at?`<p>回访凭证 ${esc(t.proof)} · ${referralDate(t.closed_at)}</p>`:''}`)).join('')}`;
+}
+
 function referralSummary({as_of,leads,orders,tickets,reminders,totals}){
   if(!as_of)return empty('暂无演练记录。合并样例可查看到账、退款和来源待核三种情况。');
   const states={unverified:['来源待核','amber'],excluded:['不计佣','quiet'],estimated:['待审核','blue'],
     approved:['已核销','blue'],paid:['已到账','mint'],refunded:['已全额退款','quiet']};
-  const date=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
-  const funds=o=>{
-    const values=[['预计',o.estimated_cents],['已审核',o.approved_cents],['已到账',o.paid_cents],['净佣金',o.net_cents]];
-    const wide=values.some(([,n])=>money(n).length>10);
-    return `<div class="ref-funds${wide?' ref-wide':''}">${values.map(([label,n])=>`<div>${label}<b>${money(n)}</b></div>`).join('')}</div>`;
-  };
-  const decision=l=>{
-    if(!l.answered_at)return '';
-    if(!l.decision_at)return `<p class="erp-warn">等待客户回应 · 执行端负责 · 复查 ${date(l.decision_due_at)}</p>`;
-    return l.declined_proof?`<p>已确认未成交 · ${date(l.decision_at)} · 凭证 ${esc(l.declined_proof)}</p>`:
-      `<p>已关联厂商订单 · ${date(l.decision_at)}</p>`;
-  };
-  const row=(name,status,body)=>`<article><div class="toolbar"><b>${esc(name)}</b>${status}</div>${body}</article>`;
-  const pending=reminders.filter(r=>!r.resolved);
-  return `<p>模拟时间 ${date(as_of)} · 各阶段金额不可相加</p>${funds(totals)}
-    <h3>内部提醒 · 待跟进 ${pending.length} · 已处理 ${reminders.length-pending.length}</h3>
-    ${pending.map(r=>`<p class="erp-warn">${esc(r.id)} · 应于 ${date(r.due_at)} 跟进</p>`).join('')}
+  const funds=o=>referralAmounts([['预计',o.estimated_cents],['已审核',o.approved_cents],
+    ['已到账',o.paid_cents],['净佣金',o.net_cents]]);
+  return `<p>模拟时间 ${referralDate(as_of)} · 各阶段金额不可相加</p>${funds(totals)}
+    ${referralReminders(reminders)}
     <h3>厂商订单 · ${orders.length} 笔</h3>
-    ${orders.map(o=>row(o.order,stamp(...states[o.status]),`
-      <p>来源 ${esc(o.source||'待核')} · 咨询 ${esc(o.lead||'未关联')} · ${date(o.at)}</p>
+    ${orders.map(o=>referralRow(o.order,stamp(...states[o.status]),`
+      <p>来源 ${esc(o.source||'待核')} · 咨询 ${esc(o.lead||'未关联')} · ${referralDate(o.at)}</p>
       <p>订单 ${money(o.amount_cents)} · 比例 ${fmt(o.rate_bps/100)}%</p>${funds(o)}
-      ${o.statement?`<p>核销单 ${esc(o.statement)} · ${date(o.reviewed_at)}</p>`:''}
-      ${o.receipt?`<p>到账凭证 ${esc(o.receipt)} · ${date(o.paid_at)}</p>
+      ${o.statement?`<p>核销单 ${esc(o.statement)} · ${referralDate(o.reviewed_at)}</p>`:''}
+      ${o.receipt?`<p>到账凭证 ${esc(o.receipt)} · ${referralDate(o.paid_at)}</p>
         <p>成本 ${money(o.cost_cents)} · 税费 ${money(o.tax_cents)}</p>`:''}
-      ${o.refunded_at?`<p>退款凭证 ${esc(o.proof)} · ${date(o.refunded_at)}</p>`:''}`)).join('')}
-    <h3>匿名咨询 · ${leads.filter(l=>l.qualified).length} / ${leads.length} 有效</h3>
-    ${leads.map(l=>row(l.lead+' · '+l.source,stamp(l.qualified?'有效':'未达条件',l.qualified?'blue':'quiet'),`
-      <p>咨询 ${date(l.at)} · 首次复查 ${date(l.follow_up)}</p>
-      <p>${l.answered_at?(l.answered_at>=l.follow_up?'逾期答复 ':'已答复 ')+date(l.answered_at):'待答复 · 执行端负责'}</p>${decision(l)}`)).join('')}
-    <h3>售后工单 · ${tickets.length} 单</h3>
-    ${tickets.map(t=>row(t.ticket+' · '+t.order,t.closed_at?stamp('已回访','mint'):t.accepted_at?stamp('厂商已接手','blue'):stamp('执行端负责','amber'),`
-      <p>${t.accepted_at?'厂商确认 '+date(t.accepted_at):'等待厂商确认接手'} · 复查 ${date(t.follow_up)}</p>
-      ${t.closed_at?`<p>回访凭证 ${esc(t.proof)} · ${date(t.closed_at)}</p>`:''}`)).join('')}`;
+      ${o.refunded_at?`<p>退款凭证 ${esc(o.proof)} · ${referralDate(o.refunded_at)}</p>`:''}`)).join('')}
+    ${referralContacts(leads,tickets)}`;
 }
 
 // Keep free text out of the upload. The host still enforces the full event
@@ -271,7 +281,7 @@ function anonymousStatement(data){
 
 // This isolated dialog never hydrates the regular inventory or sales snapshot.
 function openReferrals(){
-  openSheet('转介对账演练',`<div id="referrals">
+  openSheet('转介对账演练',`<div id="referrals" class="ref-report">
     <p>仅合并匿名模拟记录，不影响库存和真实收入。重复合并相同记录不会重复计佣。</p>
     <div class="toolbar">
       <button type="button" class="btn primary" data-example>合并模拟样例</button>
@@ -328,5 +338,97 @@ function openReferrals(){
     a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),30000);
   };
+  load();
+}
+
+// Automatic evidence is read-only and never merged with imported examples.
+function automaticReport({as_of,sources,orders,leads,tickets,reminders}){
+  if(!as_of&&!sources.length)return empty('等待本地模拟厂商推送订单和归因凭证。');
+  const states={
+    unverified:['待核实','amber'],placed:['已下单','quiet'],excluded:['不计佣','quiet'],
+    estimated:['已支付 · 待审核','blue'],approved:['已审核','blue'],disbursed:['已拨款 · 待到账','blue'],
+    received:['已到账','mint'],refunded:['已退款','quiet'],clawback_due:['待扣回','amber'],reversed:['已扣回','quiet']
+  };
+  const adjustments=o=>`<p>订单退款 ${money(o.refunded_cents)} · 佣金扣回 ${money(o.reversed_cents)} · 成本 ${money(o.cost_cents)} · 税费 ${money(o.tax_cents)}</p>
+    ${o.outstanding_cents?`<p class="erp-warn">待扣回 ${money(o.outstanding_cents)}，待厂商确认</p>`:''}`;
+  const titles=new Map(snapshot.jobs.filter(j=>j.status==='published'&&j.receipt)
+    .map(j=>[j.receipt,[j.platform,j.draft?.title].filter(Boolean).join(' · ')]));
+  const sourceRow=s=>referralRow(titles.get(s.source)||'匿名来源',stamp(fmt(s.orders)+' 笔成交','blue'),`
+    <p class="ref-code">${esc(s.source)}</p>
+    <p>有效咨询 ${fmt(s.qualified_leads)} · 直接成交 ${fmt(s.direct)} · 咨询后成交 ${fmt(s.orders-s.direct)}</p>
+    ${referralAmounts([['预计',s.estimated_cents],['已到账',s.received_cents],['待扣回',s.outstanding_cents],['净佣金',s.net_cents]])}
+    ${adjustments(s)}`);
+  const evidenceRows=o=>{
+    const rows=[['归因',o.proof,o.attributed_at],['支付',o.payment,o.paid_at],['审核',o.statement,o.reviewed_at],
+      ['拨款',o.payout,o.disbursed_at],['到账',o.receipt,o.received_at]];
+    for(const item of o.refunds)rows.push(['退款',item.id,item.at,item.cents]);
+    for(const item of o.reversals)rows.push(['扣回',item.id,item.at,item.cents]);
+    return rows.filter(([,id])=>id).sort((a,b)=>a[2]-b[2]).map(([key,id,at,cents])=>
+      `<p>${key}凭证 ${esc(id)}${cents?' · '+money(cents):''} · ${referralDate(at)}</p>`).join('');
+  };
+  const orderRow=o=>{
+    const path=o.lead?'咨询 '+esc(o.lead):o.source&&o.status!=='unverified'?'直接下单':'路径待核';
+    const evidence=evidenceRows(o);
+    return referralRow(o.order,stamp(...(states[o.status]||states.unverified)),`
+      <p>${path} · 来源 <span class="ref-code">${esc(o.source||'待核')}</span></p>
+      ${o.reason?`<p class="erp-warn">${esc(o.reason)}</p>`:''}
+      ${o.unallocated_cents?`<p class="erp-warn">争议入账 ${money(o.unallocated_cents)}，暂不计入来源或净佣金</p>`:''}
+      <p>厂商订单 ${money(o.amount_cents)} · 预计佣金 ${money(o.estimated_cents)}</p>
+      ${referralAmounts([['已审核',o.approved_cents],['已拨款',o.disbursed_cents],['已到账',o.received_cents],['净佣金',o.net_cents]])}
+      ${adjustments(o)}
+      ${evidence?`<details data-order="${esc(o.order)}"><summary>查看凭证</summary>
+        ${o.placed_at?`<p>下单时间 ${referralDate(o.placed_at)}</p>`:''}${evidence}</details>`:''}`);
+  };
+  return `<p>${as_of?'模拟时间 '+referralDate(as_of)+' · ':''}各阶段金额不可相加</p>
+    ${referralReminders(reminders)}
+    <h3>来源收益 · ${sources.length} 个来源</h3>
+    ${sources.map(sourceRow).join('')}
+    <h3>厂商订单 · ${orders.length} 笔</h3>
+    ${orders.map(orderRow).join('')}
+    ${referralContacts(leads,tickets)}`;
+}
+
+function openAutoReferrals(){
+  openSheet('自动转介对账 · 模拟',`<div id="auto-referrals" class="ref-report">
+    <div class="toolbar"><span class="sub">每 5 秒刷新，不计入真实收入</span>
+      <button class="subbtn" type="button">立即刷新</button></div>
+    <div role="status" class="sub">正在核对模拟数据…</div><div data-report></div>
+  </div>`,true);
+  const view=sheet.querySelector('#auto-referrals'), report=view.querySelector('[data-report]');
+  const update=view.querySelector('button'), status=view.querySelector('[role=status]');
+  const session=token;
+  const active=()=>sheet.open&&view.isConnected&&!authNeeded&&token===session&&snapshot?.referral_simulation===true;
+  let timer, version='';
+  sheet.addEventListener('close',()=>{clearTimeout(timer);view.replaceChildren()},{once:true});
+  async function load(){
+    clearTimeout(timer);
+    if(!active()){view.replaceChildren();return}
+    update.disabled=true;
+    try{
+      const data=await request('referrals/auto');
+      if(!active())return;
+      if(data.simulation!==true)throw Error();
+      const next=JSON.stringify(data);
+      if(version!==next){
+        const open=new Set([...report.querySelectorAll('details[open]')].map(d=>d.dataset.order));
+        report.innerHTML=automaticReport(data);
+        for(const d of report.querySelectorAll('details'))d.open=open.has(d.dataset.order);
+        version=next;
+      }
+      status.textContent='';
+    }catch{
+      if(active()){
+        report.replaceChildren();
+        version='';
+        status.textContent='暂时无法核对模拟数据，正在重试。';
+      }
+    }finally{
+      if(active()){
+        update.disabled=false;
+        timer=setTimeout(load,5000);
+      }else view.replaceChildren();
+    }
+  }
+  update.onclick=load;
   load();
 }

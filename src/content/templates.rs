@@ -122,6 +122,10 @@ pub fn generate(
         asset: asset.into(),
     };
     let mut draft = match platform {
+        super::SIM_BLOG => make("选型指南", title("｜订阅前核对这三项"),
+            block(&[super::DISCLOSURE, name, &detail, &price_cn,
+                "先核对功能是否够用，再比较续费价格和退订条件。可以直接前往模拟厂商选购，也可以先查看售前问答。"]),
+            "仅用原创素材，购买和售后由模拟厂商办理。"),
         "小红书" => {
             let intro = if audience.is_empty() {
                 format!("挑{name}时，先把这三个问题存下来。")

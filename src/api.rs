@@ -22,6 +22,7 @@ pub struct Tokens {
     pub owner: Option<String>,
     pub worker: Option<String>,
     pub erp: Option<String>,
+    pub vendor_demo: Option<String>,
 }
 
 fn matches_token(headers: &HeaderMap, expected: &str) -> bool {
@@ -74,7 +75,12 @@ async fn protect(
         };
         request.extensions_mut().insert(name);
     } else if path.starts_with("/api/") {
-        let ok = if path == "/api/inbox/permit" {
+        let ok = if path == "/api/referrals/events" {
+            tokens
+                .vendor_demo
+                .as_ref()
+                .is_some_and(|t| matches_token(headers, t))
+        } else if path == "/api/inbox/permit" {
             crate::inbox::enabled()
                 && std::env::var("QCO_SOCIAL_INBOX_TOKEN").is_ok_and(|t| matches_token(headers, &t))
         } else if path == "/api/erp/import" {
@@ -109,7 +115,7 @@ pub fn routes(state: Engine, tokens: Tokens) -> Router {
     Router::new()
         .merge(crate::erp::routes())
         .merge(crate::inbox::routes())
-        .merge(crate::referrals::routes())
+        .merge(crate::referrals::routes(state.referral_simulation))
         .route(
             "/inbox.js",
             get(async || {

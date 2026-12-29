@@ -144,6 +144,32 @@ impl Store {
         }
         Ok(result)
     }
+    // Only called on the isolated simulator. Read publication receipts and
+    // merge a whole vendor delivery under the same single-writer lock.
+    pub(crate) fn vendor_demo<R>(
+        &self,
+        merge: impl FnOnce(&Ledger, Option<&str>) -> Validation<(R, Option<String>)>,
+    ) -> Validation<R> {
+        let guard = self.inner.lock().expect("ledger lock poisoned");
+        let conn = &guard.0;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vendor_demo(
+            id INTEGER PRIMARY KEY CHECK(id=1), events TEXT NOT NULL);",
+        )
+        .map_err(|_| WRITE_FAILED)?;
+        let saved: Option<String> = conn
+            .query_row("SELECT events FROM vendor_demo WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|_| "模拟厂商记录读取失败")?;
+        let (result, changes) = merge(&guard.1, saved.as_deref())?;
+        if let Some(data) = changes {
+            conn.execute("INSERT INTO vendor_demo VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET events=excluded.events",[data])
+                .map_err(|_|WRITE_FAILED)?;
+        }
+        Ok(result)
+    }
     pub fn change<R>(&self, f: impl FnOnce(&mut Ledger) -> Validation<R>) -> Validation<R> {
         self.change_with_limit(ADMISSION_LIMIT, f)
     }

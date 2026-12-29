@@ -292,3 +292,14 @@ fn price_mismatch_blocks_even_when_the_first_quoted_price_is_correct() {
     draft.body = "A1，3.5 mm 接口，功率 15W，图 1 / 3，9∶16 竖屏，12 元件".into();
     assert_eq!(inspect_price(&draft, 69900).len(), 3);
 }
+
+#[test]
+fn simulated_blog_requires_disclosure_before_any_copy() {
+    let mut draft = demo(SIM_BLOG);
+    assert!(inspect(SIM_BLOG, &draft).is_empty());
+    assert!(draft.body.starts_with(DISCLOSURE));
+    draft.body = draft.body[DISCLOSURE.len()..].trim().to_owned();
+    assert!(!inspect(SIM_BLOG, &draft).is_empty());
+    draft.body.push_str(DISCLOSURE);
+    assert!(!inspect(SIM_BLOG, &draft).is_empty());
+}

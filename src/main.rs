@@ -2,7 +2,7 @@ use anyhow::{ensure, Context, Result};
 use qcopc::{
     api::{routes, Tokens},
     connectors::Connectors,
-    content::PLATFORMS,
+    content::{PLATFORMS, SIM_BLOG},
     engine::Engine,
     store::Store,
 };
@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
         owner: secret("QCO_TOKEN")?,
         worker: secret("QCO_WORKER_TOKEN")?,
         erp: secret("QCO_ERP_IMPORT_TOKEN")?,
+        vendor_demo: secret("QCO_SIM_VENDOR_TOKEN")?,
     };
     let allowed: Vec<String> = env::var("QCO_PUBLISH_ALLOWLIST")
         .unwrap_or_default()
@@ -61,19 +62,46 @@ async fn main() -> Result<()> {
     );
     let mut bridges = Connectors::from_env()?;
     ensure!(
-        allowed.iter().all(|v| PLATFORMS.contains(&v.as_str())),
+        (tokens.vendor_demo.is_some() && allowed == [SIM_BLOG])
+            || allowed.iter().all(|v| PLATFORMS.contains(&v.as_str())),
         "发布白名单存在未知平台"
     );
     bridges.check_scopes(&allowed)?;
     if !allowed.is_empty() {
         ensure!(bridges.can_publish(), "请同时配置发布桥和令牌")
     }
-    let path = env::var_os("QCO_DATA_DIR")
+    let mut path = env::var_os("QCO_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data"));
+    let demo = tokens.vendor_demo.is_some();
+    if demo {
+        ensure!(
+            addr.ip().is_loopback()
+                && tokens.owner.is_some()
+                && tokens.worker.is_none()
+                && tokens.erp.is_none()
+                && env::var_os("QCO_SOCIAL_INBOX_TOKEN").is_none()
+                && env::var_os("QCO_NODES").is_none()
+                && env::var_os("QCO_DATA_DIR").is_some_and(|s| !s.is_empty())
+                && !path.join("qcopc.sqlite").exists(),
+            "自动转介演练需单独的空数据目录、负责人令牌和回环监听，不能连接其他业务服务"
+        );
+        ensure!(
+            allowed == [SIM_BLOG]
+                && env::var("QCO_PUBLISH_ACCOUNT").as_deref() == Ok("sim-channel")
+                && bridges.is_local_rehearsal()
+                && secret("QCO_PUBLISH_TOKEN")?.is_some(),
+            "自动转介演练仅允许本地模拟发布桥和指定模拟账号"
+        );
+        path.push("automatic-demo");
+    }
     std::fs::create_dir_all(&path)?;
     let fleet = qcopc::fleet::Fleet::load(path.clone(), &mut bridges)?;
-    let store = Store::open(&path.join("qcopc.sqlite"))?;
+    let store = Store::open(&path.join(if demo {
+        "simulation.sqlite"
+    } else {
+        "qcopc.sqlite"
+    }))?;
     store.read(|l| fleet.check_registry(l, &bridges))?;
     let target = if allowed.is_empty() {
         String::new()
@@ -90,6 +118,7 @@ async fn main() -> Result<()> {
         bridges.publish_target(&account)?
     };
     let mut app = Engine::new(store, bridges, allowed, target);
+    app.referral_simulation = demo;
     app.fleet = fleet;
     app.recover_fleet(true).map_err(anyhow::Error::msg)?;
     app.recover_assignments(true).map_err(anyhow::Error::msg)?;

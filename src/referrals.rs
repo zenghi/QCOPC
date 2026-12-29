@@ -16,10 +16,17 @@ const MAX_RECORDS: usize = 1000;
 const END: i64 = 4_102_444_800;
 const MAX_CENTS: i64 = 100_000_000;
 
-pub fn routes() -> Router<Engine> {
-    Router::new()
+mod automatic;
+
+pub fn routes(automatic: bool) -> Router<Engine> {
+    let routes = Router::new()
         .route("/api/referrals", get(show))
-        .route("/api/referrals/import", post(import))
+        .route("/api/referrals/import", post(import));
+    if automatic {
+        routes.merge(automatic::routes())
+    } else {
+        routes
+    }
 }
 
 #[derive(Deserialize)]

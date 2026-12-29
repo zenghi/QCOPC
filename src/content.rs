@@ -10,6 +10,10 @@ pub use self::checks::contains_private;
 pub use self::prices::inspect_price;
 pub use self::templates::generate;
 
+// This channel is never included in a normal host's platform list.
+pub const SIM_BLOG: &str = "模拟博客";
+pub const DISCLOSURE: &str = "广告 · 本地演练，若通过推荐入口购买，我们可能获得佣金。";
+
 pub const PLATFORMS: [&str; 18] = [
     "小红书",
     "抖音",
@@ -71,7 +75,11 @@ fn limits(platform: &str) -> (usize, usize) {
 /// Validate every exported field. Never include the matched secret in the report.
 pub fn inspect(platform: &str, draft: &Draft) -> Vec<String> {
     let mut issues = Vec::new();
-    if !PLATFORMS.contains(&platform) {
+    if platform == SIM_BLOG {
+        if !draft.body.starts_with(DISCLOSURE) {
+            issues.push("模拟推广稿须保留开头的佣金披露".into());
+        }
+    } else if !PLATFORMS.contains(&platform) {
         issues.push("发布渠道未识别".into());
     }
     let (title_limit, body_limit) = limits(platform);

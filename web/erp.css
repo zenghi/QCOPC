@@ -40,15 +40,16 @@
   .erp-order-line{grid-template-columns:minmax(0,1fr) 67px 40px;gap:7px}
 }
 .erp-rehearsal{margin:-7px 0 15px}
-#referrals summary{cursor:pointer;margin-top:14px;color:var(--blue);font-size:15px;padding:7px 0}
-#referrals h3{margin:22px 0 7px}
-#referrals p{margin:6px 0}
+.ref-report summary{cursor:pointer;margin-top:14px;color:var(--blue);font-size:15px;padding:7px 0}
+.ref-report h3{margin:22px 0 7px}
+.ref-report p{margin:6px 0}
 #referrals>p{margin:0 0 15px}
-#referrals article{padding:13px 0;border-top:1px solid var(--line)}
+.ref-report article{padding:13px 0;border-top:1px solid var(--line)}
 .ref-funds{display:grid;gap:6px;grid-template-columns:repeat(4,minmax(0,1fr));color:var(--sub);font-size:13px}
 .ref-funds>div{border:1px solid var(--line);border-radius:10px;padding:9px;background:var(--surface)}
 .ref-funds b{display:block;color:var(--fg);font-size:16px}
 .ref-funds>div:last-child b{color:var(--mint)}
+.ref-funds>div:last-child b.loss{color:var(--warning)}
 .ref-funds.ref-wide{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media(max-width:600px){
   .ref-funds{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -57,3 +58,10 @@
   .ref-funds.ref-wide{grid-template-columns:minmax(0,1fr)}
   .ref-wide>div{display:flex;align-items:center;justify-content:space-between;gap:5px}
 }
+#auto-referrals>.toolbar{gap:4px 12px}
+#auto-referrals summary{margin-top:0}
+#auto-referrals article>.toolbar{gap:6px}
+#auto-referrals article>.toolbar b{flex:1 1 10em}
+#auto-referrals .ref-code{font-size:13px;word-break:break-all}
+#auto-referrals [role=status]:not(:empty){margin-top:10px;color:var(--warning)}
+#auto-referrals [data-report] article:first-of-type{border-top:0}

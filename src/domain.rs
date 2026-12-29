@@ -115,7 +115,11 @@ impl Plan {
         )?;
         for (i, p) in self.platforms.iter().enumerate() {
             check(
-                PLATFORMS.contains(&p.as_str()) && !self.platforms[..i].contains(p),
+                (if allowed == [crate::content::SIM_BLOG] {
+                    p == crate::content::SIM_BLOG
+                } else {
+                    PLATFORMS.contains(&p.as_str())
+                }) && !self.platforms[..i].contains(p),
                 "平台未支持或重复",
             )?;
         }

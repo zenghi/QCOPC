@@ -16,6 +16,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct Engine {
+    pub referral_simulation: bool,
     pub store: Arc<Store>,
     pub bridges: Connectors,
     pub fleet: crate::fleet::Fleet,
@@ -116,6 +117,7 @@ impl Engine {
             vec![]
         };
         Self {
+            referral_simulation: false,
             store: Arc::new(store),
             model_profile: bridges.model_profile(),
             bridges,
@@ -143,7 +145,7 @@ impl Engine {
             for j in jobs.as_array_mut().unwrap(){
                 let map=j.as_object_mut().unwrap();map.remove("lease");map.remove("expires");
             }
-            json!({"paused":l.paused,"platforms":content::PLATFORMS,"models":self.bridges.labels(),
+            json!({"referral_simulation":self.referral_simulation,"paused":l.paused,"platforms":if self.referral_simulation { vec![content::SIM_BLOG] } else {content::PLATFORMS.to_vec()},"models":self.bridges.labels(),
                 "publishable":self.allowed,"publish_target":self.target,"publish_scopes":self.bridges.scopes,"workers":workers,"inbox":crate::inbox::enabled(),"fleet":self.fleet.snapshot(l),"erp":crate::erp::snapshot(l),"assignments":l.assignments,"goals":l.goals,"jobs":jobs,"events":l.events})
         })
     }
@@ -251,6 +253,9 @@ impl Engine {
         })
     }
     pub fn resolve(&self, id: &str, receipt: &str) -> Validation<()> {
+        if self.referral_simulation {
+            return Err("自动转介演练仅采信本地模拟发布桥的回执".into());
+        }
         if receipt.trim().is_empty() || receipt.len() > 256 || receipt.chars().any(char::is_control)
         {
             return Err("请提供有效的已发布回执".into());
@@ -383,6 +388,13 @@ impl Engine {
                 Status::Scheduled => {
                     if goal.publish_expired {
                         j.transition(Status::Ready, EXPIRED);
+                    } else if self.referral_simulation
+                        && (p.publish_until.is_none() || p.publish_platforms.is_none())
+                    {
+                        j.transition(
+                            Status::Ready,
+                            "模拟来源须明确授权渠道和截止时间，仅保留草稿",
+                        );
                     } else if !p.publishes_to(&j.platform) || !self.allowed.contains(&j.platform) {
                         j.transition(Status::Ready, "渠道未启用，保留草稿");
                     } else if self.target.is_empty() || p.publish_target != self.target {
@@ -485,6 +497,12 @@ impl Engine {
         }
         if job.status == Status::Publishing {
             let mut payload = json!({"job_id":job.id,"platform":job.platform,"product":p.product,"draft":job.draft});
+            if self.referral_simulation {
+                let source = format!("sim-{}", job.id);
+                payload["simulation"] = json!(true);
+                payload["source"] = json!(source);
+                payload["checkout_path"] = json!(format!("/checkout/{source}"));
+            }
             if !p.creative.is_empty() {
                 match self.publish_media(&job.goal_id) {
                     Ok(v) => payload["media"] = v,
@@ -513,6 +531,9 @@ impl Engine {
                     .is_ok_and(|r| l.jobs.iter().any(|j| &j.receipt == r));
                 let j = owned(l, &job)?;
                 match result {
+                    Ok(r) if self.referral_simulation && r != format!("sim-{}", job.id) => {
+                        j.transition(Status::Unknown, "模拟发布回执与来源不匹配，停止归因")
+                    }
                     Ok(_) if duplicate => {
                         j.transition(Status::Unknown, "回执已用于其他任务，请核实，禁止自动重发")
                     }

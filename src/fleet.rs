@@ -314,7 +314,8 @@ impl Fleet {
                 .context("QCO_NODES 格式错误")?;
         let mut pool = Self {
             dir: path.join("assets"),
-            pairing: env::var_os("QCO_TOKEN").is_some(),
+            pairing: env::var_os("QCO_TOKEN").is_some()
+                && env::var_os("QCO_SIM_VENDOR_TOKEN").is_none(),
             ..Self::default()
         };
         ensure!(list.len() <= 128, "节点数量超限");
