@@ -1,6 +1,6 @@
 //! Every task has a durable owner, a bounded lease and a next action. Local
 //! reviews are separate from drafting; publication is never a retryable stage.
-mod sim_receipts;
+pub(crate) mod sim_receipts;
 use crate::{
     connectors::{Connectors, PublishFailure},
     content::{self, Draft},
@@ -152,11 +152,12 @@ impl Engine {
                 map.remove("expires");
                 map.remove("sim_check");
                 map.remove("sim_result");
+                map.remove("sim_sent_at");
                 if self.referral_simulation && matches!(job.sim_result, Some(SimReceiptResult::Recovered)) {
                     map.insert("sim_recovered".into(), Value::Bool(true));
                 }
                 if let Some(progress) = self.receipt_progress(l, job, t) {
-                    map.insert("receipt_check".into(), progress);
+                    map.insert("receipt_check".into(), json!(progress));
                 }
             }
             json!({"referral_simulation":self.referral_simulation,"paused":l.paused,"platforms":if self.referral_simulation { vec![content::SIM_BLOG] } else {content::PLATFORMS.to_vec()},"models":self.bridges.labels(),

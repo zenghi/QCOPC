@@ -365,14 +365,78 @@ class PublisherRecovery(unittest.TestCase):
         other.setUp()
         key = self.start_lost()
         self.wait_status(key, "unknown")
+        h.checkout("sim-" + key, assisted=True)
         h.stop()
         original = h.config()
         h.config = lambda: original | dict(QCO_PUBLISH_URL=other.config()["QCO_PUBLISH_URL"])
         h.start()
         time.sleep(3)
         self.assertFalse(other.receipt_calls or other.publish_calls)
+        review, = h.report()["receipt_reviews"]
+        self.assertEqual(review["status"], "target_changed")
         self.assertFalse(h.report()["sources"])
         self.assertEqual(h.publish_calls, [key, key])
+
+    def test_only_consistent_paid_evidence_can_replace_a_decision_reminder(self):
+        h = self.h
+        cutoff = int(time.time()) + 180
+        key = self.start_lost(publish_until=cutoff)
+        job = self.wait_status(key, "unknown")
+        h.api("/goals/" + job["goal_id"] + "/pause", {"paused": True})
+        source, t = "sim-" + key, job["updated_at"]
+        events, due = [], {"sim-ticket"}
+        for case in ("wrong", "foreign", "early", "expired", "unanswered", "late", "unqualified",
+                     "partial", "premature", "unpaid", "duplicate", "held"):
+            lead = "sim-lead-" + case
+            due.add(lead)
+            origin = "sim-other" if case in ("wrong", "foreign") else source
+            events.append(dict(type="inquiry", lead=lead, source=origin, at=t,
+                               qualified=case != "unqualified", follow_up=t+20))
+            if case != "unanswered":
+                events.append(dict(type="answer", lead=lead, at=t+(10 if case == "late" else 1),
+                                   follow_up=t+25))
+            link, placed, paid = demo.sale(origin if case == "foreign" else source, t, case, lead)
+            if case == "early":
+                link["at"] = job["due_at"] - 1
+            if case == "expired":
+                placed["at"] = paid["at"] = cutoff
+            if case == "partial":
+                paid["paid_cents"] -= 1
+            if case == "premature":
+                paid["at"] = placed["at"] - 1
+            events.extend((link, placed))
+            if case == "held":
+                pending_payment = paid
+            elif case != "unpaid":
+                events.append(paid)
+        events.append(dict(type="ticket", order="sim-held", ticket="sim-ticket", at=t+9, follow_up=t+20))
+        # A proof reused on a second order invalidates both, including a direct sale.
+        clash = demo.sale(source, t, "clash")
+        clash[-1]["payment"] = "sim-pay-duplicate"
+        events.extend(clash)
+
+        def pending(snapshot):
+            return {r["id"] for r in snapshot["reminders"] if not r["resolved"]}
+
+        before = h.push(*reversed(events), as_of=cutoff+10)
+        self.assertFalse(before["receipt_reviews"])
+        self.assertEqual(pending(before), due)
+        held = h.push(pending_payment)
+        review, = held["receipt_reviews"]
+        self.assertEqual(review["review_at"], pending_payment["at"])
+        self.assertEqual(review["orders"], [dict(order="sim-held", lead="sim-lead-held",
+                                                payment="sim-pay-held")])
+        self.assertEqual(pending(held), due - {"sim-lead-held"})
+        self.assertTrue(all(l["decision_at"] is None for l in held["leads"]))
+        self.assertFalse(held["sources"] or h.receipt_calls)
+        self.assertEqual(h.push(pending_payment), held)
+        h.stop()
+        h.start()
+        self.assertEqual(h.report(), held)
+        # A late contradiction must restore the original overdue reminder.
+        conflict = h.push(dict(pending_payment, payment="sim-pay-change"))
+        self.assertFalse(conflict["receipt_reviews"] or h.receipt_calls)
+        self.assertEqual(pending(conflict), due)
 
     def test_pause_suspends_lookup_and_resume_never_reposts(self):
         h = self.h
@@ -445,10 +509,15 @@ class PublisherRecovery(unittest.TestCase):
         self.assertEqual(check(paused)["status"], "paused")
         earliest = check(paused)["retry_at"]
         self.assertGreater(earliest, cutoff)
+        h.checkout("sim-" + key)
+        self.assertEqual(h.report()["receipt_reviews"][0]["status"], "paused")
         h.api("/pause", {"paused": False})
+        self.assertEqual(h.report()["receipt_reviews"][0]["status"], "no_retry")
         time.sleep(max(0, earliest + 1 - time.time()))
         state = h.api("/state")
         self.assertEqual(check(state)["status"], "expired")
+        review, = h.report()["receipt_reviews"]
+        self.assertEqual((review["status"], review["review_at"]), ("expired", cutoff))
         self.assertEqual(h.receipt_calls, [key])
         self.assertEqual(h.publish_calls, [key, key])
         self.assertFalse(h.report()["sources"])
@@ -486,9 +555,8 @@ class PublisherRecovery(unittest.TestCase):
             for assisted in (False, True):
                 route, intent = "/checkout/" + source, h.begin(source, assisted)
                 purchases.append((route, intent, h.visit(route, intent)))
-        original = h.posts
         before = h.report()
-        self.assertEqual((len(original), len(before["orders"]), len(before["leads"])), (4, 8, 4))
+        self.assertEqual((len(h.posts), len(before["orders"]), len(before["leads"])), (4, 8, 4))
         self.assertFalse(before["sources"])
         self.assertTrue(all(o["status"] == "unverified" for o in before["orders"]))
 
@@ -498,16 +566,42 @@ class PublisherRecovery(unittest.TestCase):
         def deferred(state):
             progress = checks(state)
             return (progress.get(conflict, {}).get("phase") == "conflict"
-                    and all(k in deadlines and k in progress and progress[k]["retry_at"] >= deadlines[k]
+                    and all(k in deadlines and progress.get(k, {}).get("phase") == "throttled"
+                            and progress[k]["retry_at"] >= deadlines[k]
                             for k in limits))
 
         waiting = checks(h.wait_for(deferred))
+        # Backoff belongs to the individual source. A later job must still
+        # recover its receipt and settle while both deadlines are outstanding.
+        healthy = self.start_lost(handler=Throttled)
+        source = "sim-" + healthy
+        self.wait_status(healthy, "published")
+        route, intent = "/checkout/" + source, h.begin(source)
+        purchases.append((route, intent, h.visit(route, intent)))
+        direct, = (o for o in h.report()["orders"] if o["source"] == source)
+        self.assertIsNone(direct["lead"])
+        settled = h.settle(direct["order"], direct["paid_at"])
+        self.assertLess(time.time(), min(deadlines.values()))
+        self.assertEqual((len(settled["orders"]), len(settled["leads"])), (9, 4))
+        self.assertEqual(sum(o["status"] == "unverified" for o in settled["orders"]), 8)
+        credited, = settled["sources"]
+        self.assertEqual((credited["source"], credited["direct"], credited["received_cents"],
+                          credited["net_cents"]), (source, 1, 10800, 10000))
+        reviews = {r["job_id"]: r for r in settled["receipt_reviews"]}
+        self.assertEqual(set(reviews), set(keys))
+        for key in limits:
+            review = reviews[key]
+            self.assertEqual((review["status"], review["review_at"], len(review["orders"])),
+                             ("throttled", waiting[key]["retry_at"], 2))
+        original = h.posts
+        self.assertEqual(len(original), 5)
         h.stop()
         h.start()
         resumed = checks(h.api("/state"))
         for key in limits:
             self.assertEqual(resumed[key]["attempts"], 1)
             self.assertEqual(resumed[key]["retry_at"], waiting[key]["retry_at"])
+        self.assertEqual(h.report()["sources"], [credited])
 
         # The persistent outage exhausts its budget while both limited jobs
         # are still waiting. Neither an outage nor a conflict is a receipt.
@@ -523,12 +617,25 @@ class PublisherRecovery(unittest.TestCase):
             self.assertGreaterEqual(reads[key][1], deadlines[key])
 
         after = h.report()
-        self.assertEqual({s["source"] for s in after["sources"]}, {"sim-" + k for k in limits})
-        for row in after["sources"]:
+        self.assertEqual(len(after["sources"]), 3)
+        remaining = {r["job_id"]: r for r in after["receipt_reviews"]}
+        self.assertEqual(set(remaining), {outage, conflict})
+        for key, status, attempts in ((outage, "unavailable", 3), (conflict, "conflict", 1)):
+            review = remaining[key]
+            self.assertEqual((review["status"], review["attempts"]), (status, attempts))
+            self.assertIn("禁止重发", review["next_step"])
+            self.assertEqual(review["orders"], reviews[key]["orders"])
+            self.assertEqual(review["id"], reviews[key]["id"])
+        for private in ("sim_sent_at", "sim_check", "sim_result", "sha256"):
+            self.assertNotIn(private, json.dumps([after, h.api("/state")]))
+        sources = {s["source"]: s for s in after["sources"]}
+        self.assertEqual(sources.pop(source), credited)
+        self.assertEqual(set(sources), {"sim-" + k for k in limits})
+        for row in sources.values():
             self.assertEqual((row["orders"], row["direct"], row["qualified_leads"],
                               row["estimated_cents"], row["received_cents"]), (2, 1, 1, 21600, 0))
         fields = ("order", "payment", "paid_at", "proof", "source", "lead")
-        self.assertCountEqual([tuple(o[f] for f in fields) for o in before["orders"]],
+        self.assertCountEqual([tuple(o[f] for f in fields) for o in [*before["orders"], direct]],
                               [tuple(o[f] for f in fields) for o in after["orders"]])
         self.assertEqual(len(after["leads"]), 4)
         for order in after["orders"]:
@@ -540,9 +647,10 @@ class PublisherRecovery(unittest.TestCase):
         for route, intent, response in purchases:
             self.assertEqual(h.visit(route, intent), response)
         self.assertEqual(h.report(), after)
+        self.assertEqual(h.settle(direct["order"], direct["paid_at"]), after)
         self.assertEqual(h.posts, original)
-        self.assertCountEqual(h.publish_calls, keys * 2)
-        self.assertCountEqual(h.receipt_calls, list(limits) * 2 + [outage] * 3 + [conflict])
+        self.assertCountEqual(h.publish_calls, [*keys, healthy] * 2)
+        self.assertCountEqual(h.receipt_calls, list(limits) * 2 + [outage] * 3 + [conflict, healthy])
 
     def test_replay_conflict_and_restart(self):
         h = self.h

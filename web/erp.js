@@ -226,8 +226,11 @@ function referralReminders(reminders){
   return `<h3>内部提醒 · 待跟进 ${pending.length} · 已处理 ${reminders.length-pending.length}</h3>
     ${pending.map(r=>`<p class="erp-warn">${esc(r.id)} · 应于 ${referralDate(r.due_at)} 跟进</p>`).join('')}`;
 }
-function referralContacts(leads,tickets){
+function referralContacts(leads,tickets,reviews=[]){
+  const pending=new Set();
+  for(const r of reviews)for(const o of r.orders)if(o.lead)pending.add(r.source+'/'+o.lead);
   const decision=l=>{
+    if(!l.decision_at&&pending.has(l.source+'/'+l.lead))return '<p class="erp-warn">已收到支付凭证 · 发布回执待核，请勿催单</p>';
     if(!l.answered_at)return '';
     if(!l.decision_at)return `<p class="erp-warn">等待客户回应 · 执行端负责 · 复查 ${referralDate(l.decision_due_at)}</p>`;
     return l.declined_proof?`<p>已确认未成交 · ${referralDate(l.decision_at)} · 凭证 ${esc(l.declined_proof)}</p>`:
@@ -361,8 +364,25 @@ function withdrawalRow(w){
       <ol>${w.allocations.map(allocation).join('')}</ol></details>`:'<p>暂不计入来源收益</p>'}`);
 }
 
+function receiptReviews(reviews){
+  if(!reviews.length)return '';
+  const evidence=o=>`<div class="toolbar">
+    <div class="ref-code">订单 ${esc(o.order)}<br>支付凭证 ${esc(o.payment)}</div>
+    <button class="subbtn" type="button" data-review-order="${esc(o.order)}" aria-label="定位凭证 · ${esc(o.order)}">定位凭证</button>
+  </div>`;
+  return `<h3>发布回执待核 · ${reviews.length} 个来源</h3>
+    <p>以下订单暂不计成交和收益，无需联系客户。</p>
+    ${reviews.map(r=>`<section class="ref-review">
+      <div class="toolbar"><b>${esc(r.label)}</b>${stamp(r.owner+'负责','amber')}</div>
+      <p>${['waiting','throttled'].includes(r.status)?'主机自动':'内部'}复查 ${referralDate(r.review_at)} · 已查询 ${fmt(r.attempts)} / ${fmt(r.limit)} 次</p>
+      <p>${esc(r.next_step)}</p>
+      <p class="ref-code">编号 ${esc(r.id)}<br>来源 ${esc(r.source)} · 任务 ${esc(r.job_id)}</p>
+      ${r.orders.map(evidence).join('')}
+    </section>`).join('')}`;
+}
+
 // Automatic evidence is read-only and never merged with imported examples.
-function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement_sync,withdrawals=[]}){
+function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement_sync,withdrawals=[],receipt_reviews=[]}){
   const pending=statement_sync?.pending;
   const progress=pending?`<p class="ref-code" role="status">模拟账单 ${esc(pending.id)} · 第 ${fmt(pending.next_page)}/${fmt(pending.pages)} 页${pending.retry_at?'待自动重试':'读取中'}，已暂存 ${fmt(pending.staged)} 行。整批通过后更新归因。</p>`:
     statement_sync?.completed?`<p class="ref-code">最近核对的模拟账单 · ${esc(statement_sync.completed)}</p>`:'';
@@ -406,13 +426,14 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
         ${o.placed_at?`<p>下单时间 ${referralDate(o.placed_at)}</p>`:''}${evidence}</details>`:''}`);
   };
   return `${progress}<p>${as_of?'模拟时间 '+referralDate(as_of)+' · ':''}各阶段金额不可相加</p>
+    ${receiptReviews(receipt_reviews)}
     ${referralReminders(reminders)}
     ${withdrawals.length?`<h3>提现对账 · ${withdrawals.length} 个批次</h3>${withdrawals.map(withdrawalRow).join('')}`:''}
     <h3>来源收益 · ${sources.length} 个来源</h3>
     ${sources.map(sourceRow).join('')}
     <h3>厂商订单 · ${orders.length} 笔</h3>
     ${orders.map(orderRow).join('')}
-    ${referralContacts(leads,tickets)}`;
+    ${referralContacts(leads,tickets,receipt_reviews)}`;
 }
 
 function openAutoReferrals(){
@@ -425,6 +446,15 @@ function openAutoReferrals(){
   const update=view.querySelector('button'), status=view.querySelector('[role=status]');
   const session=token;
   const active=()=>sheet.open&&view.isConnected&&!authNeeded&&token===session&&snapshot?.referral_simulation===true;
+  report.onclick=event=>{
+    const button=event.target.closest('button[data-review-order]');
+    if(!button||!active())return;
+    const details=[...report.querySelectorAll('details[data-order]')].find(d=>d.dataset.order===button.dataset.reviewOrder);
+    if(!details)return;
+    details.open=true;
+    details.querySelector('summary').focus({preventScroll:true});
+    details.scrollIntoView({block:'center'});
+  };
   let timer, version='';
   sheet.addEventListener('close',()=>{clearTimeout(timer);view.replaceChildren()},{once:true});
   async function load(){

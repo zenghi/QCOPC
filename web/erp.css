@@ -63,6 +63,10 @@
 #auto-referrals article>.toolbar{gap:6px}
 #auto-referrals article>.toolbar b{flex:1 1 10em}
 #auto-referrals .ref-code{font-size:13px;word-break:break-all}
+#auto-referrals .ref-review{margin:10px 0;padding:12px;border:1px solid var(--line);border-left:3px solid var(--warning);border-radius:12px;background:var(--surface);overflow-wrap:anywhere}
+#auto-referrals .ref-review .toolbar{gap:6px 12px;flex-wrap:wrap}
+#auto-referrals .ref-review .toolbar+.toolbar,#auto-referrals .ref-review p+.toolbar{border-top:1px solid var(--line);padding-top:9px;margin-top:9px}
+#auto-referrals .ref-review .ref-code{flex:1 1 16em;min-width:0}
 #auto-referrals [data-withdrawal] ol{margin:0;padding-inline-start:22px}
 #auto-referrals [data-withdrawal] li+li{border-top:1px solid var(--line);padding-top:4px;margin-top:10px}
 #auto-referrals [data-withdrawal] .ref-code span{display:inline-block;max-width:100%}

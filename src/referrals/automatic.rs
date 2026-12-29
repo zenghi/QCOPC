@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod partner;
+mod receipt_reviews;
 mod settlement;
 mod statements;
 mod withdrawals;
@@ -170,12 +171,8 @@ impl Event {
 }
 
 type Windows = BTreeMap<Id, (i64, i64)>;
-fn windows(ledger: &Ledger) -> Windows {
-    let deadlines: BTreeMap<_, _> = ledger
-        .goals
-        .iter()
-        .filter_map(|g| g.plan.publish_until.map(|end| (&g.id, end)))
-        .collect();
+type Deadlines<'a> = BTreeMap<&'a str, i64>;
+fn windows(ledger: &Ledger, deadlines: &Deadlines) -> Windows {
     ledger
         .jobs
         .iter()
@@ -185,7 +182,7 @@ fn windows(ledger: &Ledger) -> Windows {
                 Id(j.receipt.clone()),
                 (
                     j.sim_published_at.unwrap_or(j.updated_at),
-                    *deadlines.get(&j.goal_id)?,
+                    *deadlines.get(j.goal_id.as_str())?,
                 ),
             ))
         })
@@ -278,7 +275,11 @@ impl Contacts {
         Ok(())
     }
 
-    fn check_due(&mut self, clock: i64) {
+    fn check_due(&mut self, clock: i64, reviews: &[receipt_reviews::Review]) {
+        let held: BTreeSet<_> = reviews
+            .iter()
+            .flat_map(|r| r.orders.iter().filter_map(|o| o.lead))
+            .collect();
         for l in self.leads.values() {
             remind(
                 &mut self.reminders,
@@ -287,6 +288,11 @@ impl Contacts {
                 l.answered_at,
                 clock,
             );
+            // Keep the reply SLA and all after-sale work independent of a
+            // payment. Suppress only the outstanding decision reminder.
+            if l.decision_at.is_none() && held.contains(&l.lead) {
+                continue;
+            }
             if let Some(due) = l.decision_due_at {
                 remind(&mut self.reminders, &l.lead, due, l.decision_at, clock);
             }
@@ -371,8 +377,13 @@ impl Stream {
         )
     }
 
-    fn project(&self, ledger: &Ledger) -> Validation<Value> {
-        let windows = windows(ledger);
+    fn project(&self, ledger: &Ledger, engine: &Engine) -> Validation<Value> {
+        let deadlines: Deadlines = ledger
+            .goals
+            .iter()
+            .filter_map(|g| Some((g.id.as_str(), g.plan.publish_until?)))
+            .collect();
+        let windows = windows(ledger, &deadlines);
         let mut contacts = Contacts::default();
         let mut contact_ids = std::collections::HashSet::new();
         let mut orders = BTreeMap::<&Id, Statement>::new();
@@ -479,6 +490,8 @@ impl Stream {
         }
         let withdrawals =
             withdrawals.reconcile(&mut orders, &conflicts, &visits, &windows, &contacts);
+        let reviews =
+            receipt_reviews::project(engine, ledger, &deadlines, &orders, &conflicts, &contacts);
         let mut rows = Vec::new();
         for (id, statement) in orders {
             rows.push(statement.row(
@@ -489,7 +502,7 @@ impl Stream {
                 &mut sources,
             ));
         }
-        contacts.check_due(self.as_of);
+        contacts.check_due(self.as_of, &reviews);
         let sources: Vec<_> = sources
             .into_iter()
             .map(|(source, totals)| {
@@ -503,7 +516,7 @@ impl Stream {
             "leads":contacts.leads.into_values().collect::<Vec<_>>(),
             "tickets":contacts.tickets.into_values().collect::<Vec<_>>(),
             "statement_sync":self.statements.status(),"withdrawals":withdrawals,
-            "reminders":contacts.reminders}),
+            "receipt_reviews":reviews,"reminders":contacts.reminders}),
         )
     }
 }
@@ -518,7 +531,7 @@ fn process(engine: Engine, delivery: Option<Delivery>) -> Response {
         if let Some(data) = delivery {
             stream.merge(data, &engine.target)?;
         }
-        let report = stream.project(ledger)?;
+        let report = stream.project(ledger, &engine)?;
         let update = if before != version(&stream) {
             Some(serde_json::to_string(&stream).map_err(|_| WRITE_FAILED)?)
         } else {

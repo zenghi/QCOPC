@@ -381,6 +381,9 @@ pub struct Job {
     pub(crate) sim_published_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sim_result: Option<SimReceiptResult>,
+    // Lower bound for internal reviews after the request digest is discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sim_sent_at: Option<i64>,
     // Lease keys never enter the owner-facing JSON.
     pub lease: String,
     pub expires: i64,
@@ -404,6 +407,7 @@ impl Job {
             sim_check: None,
             sim_published_at: None,
             sim_result: None,
+            sim_sent_at: None,
             lease: String::new(),
             expires: 0,
         }

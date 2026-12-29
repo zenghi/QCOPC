@@ -250,7 +250,7 @@ impl Engine {
                         s.as_of = s.as_of.max(finished.as_of);
                         s.events.extend(finished.staged);
                         require(s.events.len() <= MAX_RECORDS * 16, "模拟事件过多")?;
-                        s.project(ledger)?;
+                        s.project(ledger, self)?;
                         s.statements.completed = Some(finished.manifest.id);
                     }
                 }

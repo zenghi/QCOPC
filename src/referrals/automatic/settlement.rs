@@ -299,6 +299,30 @@ impl<'a> Statement<'a> {
         Ok((source, placed))
     }
 
+    // The order, attribution, optional answered inquiry and payment must
+    // agree even to put a customer reminder on hold. No revenue is projected.
+    pub(super) fn pending_payment(
+        &self,
+        order: &'a Id,
+        candidates: &Windows,
+        contacts: &Contacts,
+    ) -> Option<(&'a Id, super::receipt_reviews::Payment<'a>)> {
+        let (source, placed) = self.matched(candidates, contacts).ok()?;
+        let paid_at = self.paid?;
+        if self.conflict || paid_at < placed || self.amount != self.paid_amount {
+            return None;
+        }
+        Some((
+            source,
+            super::receipt_reviews::Payment {
+                order,
+                payment: self.payment?,
+                paid_at,
+                lead: self.lead,
+            },
+        ))
+    }
+
     fn evaluate(&self, share: Option<Share<'a>>) -> Result<(&'static str, Money), &'static str> {
         if let Some(action) = self.action {
             if action.state == ActionState::Reversed {

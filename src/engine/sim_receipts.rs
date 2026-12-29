@@ -4,19 +4,37 @@ use super::{Engine, Job, Ledger, SimReceiptCheck, SimReceiptResult, Status, Vali
 use crate::{connectors::read_body, content::SIM_BLOG, domain::now};
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
 const LIMIT: u8 = 3;
 
 #[derive(PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum CheckState {
+pub(crate) enum CheckState {
     Pending,
     Paused,
     Expired,
     TargetChanged,
     Stopped,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Lookup,
+    Throttled,
+    Conflict,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Progress {
+    pub status: CheckState,
+    pub phase: Phase,
+    pub attempts: u8,
+    pub limit: u8,
+    pub retry_at: i64,
 }
 
 pub(super) fn prepare(payload: &Value, expires: i64) -> SimReceiptCheck {
@@ -146,33 +164,41 @@ impl Engine {
         Pending
     }
 
-    pub(super) fn receipt_progress(&self, ledger: &Ledger, job: &Job, t: i64) -> Option<Value> {
+    pub(crate) fn receipt_progress(&self, ledger: &Ledger, job: &Job, t: i64) -> Option<Progress> {
         if !self.referral_simulation || job.status != Status::Unknown {
             return None;
         }
         if let Some(result) = job.sim_result {
             let (phase, attempts) = match result {
-                SimReceiptResult::Conflict(n) => ("conflict", n),
-                SimReceiptResult::Unavailable => ("unavailable", LIMIT),
+                SimReceiptResult::Conflict(n) => (Phase::Conflict, n),
+                SimReceiptResult::Unavailable => (Phase::Unavailable, LIMIT),
                 SimReceiptResult::Recovered => return None,
             };
-            return Some(json!({"attempts":attempts,"limit":LIMIT,"phase":phase,
-                "retry_at":0,"status":CheckState::Stopped}));
+            return Some(Progress {
+                attempts,
+                limit: LIMIT,
+                phase,
+                retry_at: 0,
+                status: CheckState::Stopped,
+            });
         }
         let check = job.sim_check.as_ref()?;
         let mut status = self.receipt_state(ledger, job, t);
         let phase = if check.attempts >= LIMIT && t >= check.retry_at {
             status = CheckState::Stopped;
-            "unavailable"
+            Phase::Unavailable
         } else if check.throttled {
-            "throttled"
+            Phase::Throttled
         } else {
-            "lookup"
+            Phase::Lookup
         };
-        Some(
-            json!({"attempts":check.attempts, "limit":LIMIT, "phase":phase,
-            "retry_at":check.retry_at, "status":status}),
-        )
+        Some(Progress {
+            attempts: check.attempts,
+            limit: LIMIT,
+            phase,
+            retry_at: check.retry_at,
+            status,
+        })
     }
 
     // Consume a bounded attempt durably before I/O. Restart cannot multiply
@@ -274,6 +300,9 @@ impl Engine {
                         "warn"
                     }
                 };
+            if job.status == Status::Unknown {
+                job.sim_sent_at = Some(query.check.sent_at);
+            }
             job.sim_check = None;
             let (goal, detail) = (job.goal_id.clone(), job.detail.clone());
             l.log(&goal, detail, level);
