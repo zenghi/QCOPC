@@ -24,6 +24,7 @@ use std::{
 use subtle::ConstantTimeEq;
 mod media;
 mod pairing;
+mod scheduler;
 use pairing::{Identity, Invitation};
 const HEARTBEAT_TTL: i64 = 22;
 const MAX_LEASE: i64 = 180;
@@ -383,13 +384,6 @@ impl Fleet {
             {
                 return Err("商品实拍不可用，或与 AI 背景冲突".into());
             }
-            if p.auto_publish
-                && p.platforms
-                    .iter()
-                    .any(|s| !matches!(s.as_str(), "Telegram" | "Mastodon"))
-            {
-                return Err("带素材实发仅支持已授权的 Telegram 和 Mastodon".into());
-            }
         } else if !p.source_id.is_empty() {
             return Err("请先选择素材类型".into());
         }
@@ -488,88 +482,6 @@ impl Fleet {
             })
             .collect();
         json!({"pairing":self.pairing,"nodes":nodes,"tasks":tasks})
-    }
-    // Rank live and free agents, favor a new executor after failure. A task
-    // only goes to a node that both the operator and the tool have authorized.
-    fn pick(&self, l: &Ledger, name: &str, requested: &[String]) -> Option<usize> {
-        if l.paused {
-            return None;
-        }
-        let live = self.live.lock().unwrap();
-        let t = now();
-        let busy: BTreeSet<_> = l
-            .fleet
-            .tasks
-            .iter()
-            .filter(|w| w.running())
-            .map(|w| &w.node)
-            .collect();
-        if busy.contains(&name.to_owned()) {
-            return None;
-        }
-        let unrated = Score::default();
-        // If only this computer can do the next video, leave ordinary copy
-        // to a peer. Compare the eligible pools only for tools we can serve.
-        let mut chosen = None;
-        let mut smallest = usize::MAX;
-        let mut eligible_caps = BTreeSet::new();
-        for (i, w) in l.fleet.tasks.iter().enumerate().filter(|(_, w)| {
-            // A newer poll with the same identity may have changed the
-            // live capabilities. Respect this request at both lease checks.
-            w.state == "queued"
-                && requested.contains(&w.cap)
-                && l.fleet.ready(w)
-                && l.goals.iter().any(|g| g.id == w.goal && !g.paused)
-        }) {
-            if eligible_caps.contains(&w.cap) {
-                continue;
-            }
-            let mut count = 0;
-            let best = live
-                .iter()
-                .filter(|(n, p)| !busy.contains(n) && t - p.at <= 8 && p.caps.contains(&w.cap))
-                .filter_map(|(n, _)| {
-                    let score = l.fleet.stats.get(n).unwrap_or(&unrated);
-                    let tool = score.tool(&w.cap);
-                    if score.disabled
-                        || tool.disabled
-                        || tool.cooldown > t
-                        || score.spent(t, self.grant(&l.fleet, n)?.daily_limit)
-                    {
-                        return None;
-                    }
-                    let prior_fail = w.attempts > 0 && &w.node == n;
-                    // Success count alone must not starve a fresh worker.
-                    // Penalize observed failures, then spread equally reliable
-                    // work across the day's least-used eligible machines.
-                    let failure_rate = tool.failed * 100 / (tool.accepted + tool.failed + 3);
-                    Some((
-                        (
-                            prior_fail,
-                            tool.streak,
-                            failure_rate,
-                            score.today(t),
-                            // Break equivalent bids in favor of the caller.
-                            // Never wait for a particular machine's next poll.
-                            n.as_str() != name,
-                        ),
-                        n,
-                    ))
-                })
-                .inspect(|_| count += 1)
-                .min_by_key(|x| x.0);
-            if best.is_some_and(|(_, n)| n == name) {
-                eligible_caps.insert(&w.cap);
-                if count < smallest {
-                    smallest = count;
-                    chosen = Some(i);
-                }
-                if smallest == 1 || eligible_caps.len() == requested.len() {
-                    break;
-                }
-            }
-        }
-        chosen
     }
 }
 
@@ -769,8 +681,14 @@ impl Engine {
                 .map(|(i, _)| i)
                 .collect();
             for i in indices {
+                if startup {
+                    // A lost host cannot judge the tool. Invalidate the lease,
+                    // but retain both the retry count and the charged quota.
+                    end_attempt(l, i, "主机重启，旧执行权已收回", "");
+                    continue;
+                }
                 let w = &l.fleet.tasks[i];
-                let why = if w.heartbeat && !startup && w.expires > t {
+                let why = if w.heartbeat && w.expires > t {
                     "节点心跳中断，执行权已收回"
                 } else {
                     "节点执行中断或超时"
@@ -907,24 +825,28 @@ fn label(cap: &str) -> &str {
     }
 }
 fn failure(l: &mut Ledger, i: usize, why: &str) {
-    let w = &mut l.fleet.tasks[i];
+    let w = &l.fleet.tasks[i];
     let stats = l.fleet.stats.entry(w.node.clone()).or_default();
-    let retired = stats.fail(&w.cap, now());
-    if w.attempts < MAX_TRIES {
-        w.transition("queued", "未通过，已重新分派")
-    } else if w.cap == "copy" {
-        w.transition("fallback", "多次失败，切回主机模板")
-    } else {
-        w.transition("blocked", "多次失败，已停止调用。检查节点后可重试")
-    }
-    let gid = w.goal.clone();
-    let suffix = if retired {
+    let suffix = if stats.fail(&w.cap, now()) {
         " · 连续失败 5 次，已停用该工具"
     } else if stats.tools[&w.cap].streak >= 2 {
         " · 该工具暂停派工 60 秒"
     } else {
         ""
     };
+    end_attempt(l, i, why, suffix);
+}
+
+fn end_attempt(l: &mut Ledger, i: usize, why: &str, suffix: &str) {
+    let w = &mut l.fleet.tasks[i];
+    if w.attempts < MAX_TRIES {
+        w.transition("queued", "已重新排队，等待派工")
+    } else if w.cap == "copy" {
+        w.transition("fallback", "已达派工次数上限，切回主机模板")
+    } else {
+        w.transition("blocked", "已达派工次数上限。检查节点后可重试")
+    }
+    let gid = w.goal.clone();
     let note = format!(
         "{} · {} · {why} · {}{suffix}",
         w.node,

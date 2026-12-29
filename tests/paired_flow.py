@@ -35,6 +35,90 @@ class SlowModel(fleet.Mock):
 
 
 class PairedFlow(unittest.TestCase):
+    def test_phone_mixed_delivery(self):
+        host = fleet.Fleet()
+        host.bridge_env = {"QCO_PUBLISH_ALLOWLIST": "X,Telegram", "QCO_PUBLISH_SCOPES":
+                           json.dumps({"X": "x:98765", "Telegram": "tg:123:-456:0"})}
+        self.addCleanup(host.doCleanups)
+        host.setUp()
+        dialogs, errors = [], []
+
+        def confirm(dialog):
+            dialogs.append(dialog.message)
+            if len(dialogs) == 2:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            try:
+                page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True,
+                                        has_touch=True, locale="zh-CN")
+                page.set_default_timeout(10_000)
+                page.on("dialog", confirm)
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.goto(host.server)
+                page.locator("#login input").fill(host.keys["owner"])
+                page.locator("#login button").click()
+                new = page.locator('[data-action="new"]:visible').first
+                new.click()
+                form = page.locator("#create")
+                form.locator('[data-action="example"]').click()
+                for option in form.locator('[name="platforms"]').all():
+                    option.set_checked(option.get_attribute("value") in ("小红书", "Telegram"))
+                auto = form.locator('[name="auto_publish"]')
+                telegram = form.locator('[name="publish_platforms"][value="Telegram"]')
+                x = form.locator('[name="publish_platforms"][value="X"]')
+                expect(auto).not_to_be_checked()
+                auto.check()
+                expect(telegram).to_be_checked()
+                # New channels and changes to media eligibility cannot add a grant.
+                form.locator('[name="platforms"][value="X"]').check()
+                expect(x).not_to_be_checked()
+                x.check()
+                form.locator('[name="creative"]').select_option("poster")
+                expect(x).to_be_hidden()
+                expect(telegram).to_be_checked()
+                form.locator('[name="creative"]').select_option("")
+                expect(x).not_to_be_checked()
+                expect(form.locator(".publishOptions")).to_contain_text("仅草稿 · 小红书、X")
+                self.assertTrue(page.locator("#sheet").evaluate("el => el.scrollWidth <= el.clientWidth"))
+                submit = form.locator('[type="submit"]')
+                submit.click()
+                self.assertIn("opctest", dialogs[0])
+                self.assertIn("Telegram · tg:123:-456:0", dialogs[0])
+                self.assertIn("仅草稿 · 小红书、X", dialogs[0])
+                self.assertNotIn("x:98765", dialogs[0])
+                self.assertFalse(host.call("/state")["goals"])
+                with page.expect_response(host.server + "/api/goals") as response:
+                    submit.click()
+                self.assertTrue(response.value.ok)
+                request = response.value.request.post_data_json
+                self.assertEqual(request["platforms"], ["小红书", "X", "Telegram"])
+                self.assertEqual(request["publish_platforms"], ["Telegram"])
+                host.wait(lambda s: len([j for j in s["jobs"] if j["status"] == "ready"]) == 2
+                          and any(j["status"] == "published" for j in s["jobs"]))
+                page.locator('a[href="#media"]:visible').first.click()
+                expect(page.locator(".toolbar")).to_contain_text("仅草稿 · 小红书、X")
+                card = page.locator(".mediaCard").filter(has_text="小红书")
+                expect(card).to_contain_text("已验收")
+                expect(card).to_contain_text("仅草稿")
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                card.click()
+                with page.expect_response(lambda r: r.url.endswith("/draft")) as saved:
+                    page.locator('#draft [type="submit"]').click()
+                self.assertTrue(saved.value.ok)
+                self.assertEqual(len(dialogs), 2, "Draft-only edits must not request publication")
+                new.click()
+                form.locator('[data-action="reuseCampaign"]').click()
+                expect(auto).not_to_be_checked()
+                expect(telegram).not_to_be_checked()
+                self.assertEqual([post["platform"] for post in host.posts], ["Telegram"])
+                self.assertFalse(errors)
+            finally:
+                browser.close()
+
     def test_single_generation_across_lost_upload_and_ack(self):
         host = fleet.Fleet()
         host.bridge_env = {"QCO_NODES": "[]"}

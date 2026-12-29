@@ -3,7 +3,14 @@ const fleetLabels={copy:'AI 文案',illustrate:'AI 配图',poster:'商品海报'
 const fleetTitle=t=>fleetLabels[t.cap]||t.cap;
 const fleetException=t=>t.state==='blocked'||t.waiting;
 const fleetClosed=t=>t.state==='done'||t.state==='fallback';
-const mediaChannels=channels=>channels.every(p=>['Telegram','Mastodon'].includes(p));
+const mediaChannel=p=>['Telegram','Mastodon'].includes(p);
+function canMatchMedia(form){
+  const data=new FormData(form);
+  if(!data.has('auto_publish'))return true;
+  const channels=data.getAll('platforms');
+  const live=data.getAll('publish_platforms').filter(p=>channels.includes(p));
+  return live.length?live.every(mediaChannel):channels.some(p=>snapshot.publishable.includes(p)&&mediaChannel(p));
+}
 // Use only capabilities the host considers usable. A busy machine can still
 // take queued work after it finishes. The coordinator always picks the node.
 function smartTools(form){
@@ -15,12 +22,11 @@ function smartTools(form){
       if(!tool?.disabled&&!tool?.cooling)active.add(cap);
     }
   }
-  const {node_copy,creative,use_models,auto_publish}=form.elements;
+  const {node_copy,creative,use_models}=form.elements;
   const copy=node_copy&&active.has('copy');
   if(node_copy)node_copy.checked=!!copy;
   if(copy&&use_models)use_models.checked=false;
-  const channels=new FormData(form).getAll('platforms');
-  const mediaAllowed=!auto_publish?.checked||mediaChannels(channels);
+  const mediaAllowed=canMatchMedia(form);
   if(creative){
     creative.value=mediaAllowed?['poster','video'].find(cap=>active.has(cap)&&
       Array.from(creative.options).some(o=>o.value===cap))||'':'';
@@ -55,12 +61,11 @@ document.addEventListener('change',event=>{
     if(status)status.textContent='';
   }
   if(input.name==='source')delete input.dataset.key;
-  const {creative,auto_publish}=form.elements;
+  const {creative}=form.elements;
   if(creative&&['creative','source'].includes(input.name))delete creative.dataset.matched;
   // Only drop automatically selected media. A manual selection or attached
   // product photo still needs an explicit choice from the owner.
-  if(['auto_publish','platforms'].includes(input.name)&&creative?.dataset.matched&&
-      auto_publish?.checked&&!mediaChannels(new FormData(form).getAll('platforms'))){
+  if(['auto_publish','platforms'].includes(input.name)&&creative?.dataset.matched&&!canMatchMedia(form)){
     creative.value='';
     creative.dispatchEvent(new Event('change',{bubbles:true}));
     form.querySelector('.fleetMatch').textContent='所选实发渠道仅支持文案';

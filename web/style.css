@@ -199,6 +199,14 @@ details[open]{padding-bottom:17px}
 .platforms label,.check{cursor:pointer;display:flex;align-items:center;gap:8px;min-height:42px;padding:8px 10px;border-radius:10px;background:#11172a;border:1px solid #323951;font-size:14px}
 .platforms label:has(:checked),.check:has(:checked){color:#f0f2ff;background:#282d61;border-color:#565fa5}
 .check{margin-top:14px}
+.publishOptions{margin-top:12px;padding:0 14px 2px;border:1px solid #414d77;border-radius:14px;background:#0d1429}
+.publishOptions legend{padding:0 6px;font-size:14px;max-width:100%;overflow-wrap:anywhere;color:#d1d8ff}
+.publishOptions .check{margin-top:7px}
+.publishOptions .check[hidden]{display:none}
+#create .check small{display:block;color:#bec8e6;font-size:13px}
+.channelSummary{display:flex;flex-wrap:wrap;gap:4px 18px}
+.channelSummary .liveScope{color:var(--mint)}
+.publishOptions .channelSummary{flex-direction:column}
 .error:not(:empty){color:#ffba9b;margin-top:10px;font-size:14px}
 #toast:not(:empty){position:fixed;z-index:10;width:max-content;max-width:90vw;left:50%;transform:translateX(-50%);bottom:32px;padding:12px 19px;color:#f3f8ff;border:1px solid #505d8e;background:#1c2645;border-radius:14px;box-shadow:0 5px 30px #02050a90;font-size:14px}
 @media(hover:hover){

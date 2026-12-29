@@ -10,13 +10,33 @@
 ```
 - models 是配置的模型标签字符串数组。publishable 是已接入发布桥且开启白名单的平台名数组。workers 项为 {name,online,last_seen,capabilities:["content"]}，不含本机，本机恒在线。
 - job.kind 为 inventory,quote,content。inventory 与 quote 不带平台，非 content draft 为 null，detail 会带计算结果。status 枚举 queued/running/review/scheduled/publishing/ready/done/published/blocked/unknown。ready 仅内容包已验收，scheduled 等待实发，published 仅实发成功，done 为本地已完成。blocked 为缺货或内容质检不合格，unknown 为回执未知禁止自动重发。通过 status 统计。events.level 是 info/ok/warn。
-- POST /api/goals 传上面 goal 去掉 id,created_at,paused,order。title和product必填，selling_points/audience选填字符串，price_cents >0，cost_cents>=0, price/cost/offer 上限 1亿分，库存/预留/qty 非负整数上限 100万，reserved<=stock。qty=0表示无询价，offer_cents=0使用标价，margin_pct=0..90, budget_cents 非负整数（经营预算记录，不执行广告花费），start_at=0 即现在，interval_min=0..10080，platforms 至少一个。默认 auto_publish=false、use_models=false，开关仅在可用时显示，实发必须所选全部在白名单且确认。use_models 发送商品公开资料到模型。示例一键可用，全本地。可带 request_id 字符串防重。实发必须传当前 /api/state 返回的 publish_target（账号标识与接口指纹），草稿目标省略此字段。
+- POST /api/goals 传上面 goal 去掉 id,created_at,paused,order。title和product必填，selling_points/audience选填字符串，price_cents >0，cost_cents>=0, price/cost/offer 上限 1亿分，库存/预留/qty 非负整数上限 100万，reserved<=stock。qty=0表示无询价，offer_cents=0使用标价，margin_pct=0..90, budget_cents 非负整数（经营预算记录，不执行广告花费），start_at=0 即现在，interval_min=0..10080，platforms 至少一个。默认 auto_publish=false、use_models=false，开关仅在可用时显示，实发必须逐渠道符合白名单且获得本次授权。use_models 发送商品公开资料到模型。示例一键可用，全本地。可带 request_id 字符串防重。实发必须传当前 /api/state 返回的 publish_target（账号标识与接口指纹），草稿目标省略此字段。
 - POST /api/pause 和 /api/goals/{id}/pause 传 {"paused":true}，恢复传 false。已发出的请求无法撤回。
-- POST /api/jobs/{id}/draft 仅 blocked 或 ready 的内容任务能发，传 Draft 四字段，触发再次质检；auto_publish 目标将按排期发出。unknown 不提供重发。
+- POST /api/jobs/{id}/draft 仅 blocked 或 ready 的内容任务能发，传 Draft 四字段，触发再次质检；仅本次目标明确授权的渠道会按排期发出。unknown 不提供重发。
 - POST /api/goals/{id}/order 传 {"action":"confirm"} 创建本地订单，仅 qty>0 库存足且 quote 已完成，单价 max(毛利底价,客户出价或售价)，确认客户接受后操作，订单仅本地。之后传 {"action":"ship"} 标已发货，{"action":"collect","amount_cents":1234} 记录本次收款，附带唯一 request_id 为必填项。goal.order 为 null 或 {unit_cents,total_cents,paid_cents,shipped:bool}。不对接银行、物流。
 - POST /api/goals/{id}/stock，传 {"stock":900,"reserved":200}。无订单时允许更正库存，自动复核报价、库存和未发出的排期。已确认订单后不可修改该快照。
 - 实际发布或登记回款时 `request_id` 必填。重试应沿用原值，禁止不同业务操作复用同一标识。
 - 默认内网模式只监听本机，参见 [工作节点](docs/worker.md) 与 [发布桥](docs/connectors.md)。
+
+## 一个目标按渠道交付
+
+`POST /api/goals` 的 `platforms` 列出全部需要制作文案的渠道，`publish_platforms` 只列本次获准实发的渠道。以下为相关字段示例，账号绑定应使用当前工作台返回的完整值。
+
+```json
+{
+  "platforms": ["小红书", "Telegram", "X", "Mastodon"],
+  "auto_publish": true,
+  "publish_platforms": ["Telegram", "Mastodon"],
+  "publish_target": "<GET /api/state 返回的 publish_target>",
+  "interval_min": 30,
+  "request_id": "<本次目标唯一标识>"
+}
+```
+
+- 示例中 Telegram 占首个排期，Mastodon 晚 30 分钟。小红书与 X 的 `due_at` 为 0，验收后为 `ready`，仅交付草稿。改稿、刷新库存和重启都不会增加授权。
+- `auto_publish=true` 时，名单须非空、无重复，按 `platforms` 的顺序选取，所有实发渠道必须在白名单中。带素材实发仅限 Telegram、Mastodon。显式 `null`、空数组或改变原请求名单后复用相同 ID 均会被拒绝。
+- 旧客户端和旧账本省略名单时沿用全部所选平台实发的规则，任何一个渠道没有获准则拒绝创建。新客户端应明确提交名单。`auto_publish=false` 时必须省略名单，保留所有平台的建议排期。
+- 保存首个带名单的目标后，SQLite 快照采用 `qcopc.v2` 格式。旧主机将拒绝加载，避免忽略授权名单。升级前先备份，回退须使用配套数据。
 
 ## 通用委派
 

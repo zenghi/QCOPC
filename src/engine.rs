@@ -332,7 +332,7 @@ impl Engine {
             match j.status {
                 Status::Review => review(j, &p),
                 Status::Scheduled => {
-                    if !p.auto_publish || !self.allowed.contains(&j.platform) {
+                    if !p.publishes_to(&j.platform) || !self.allowed.contains(&j.platform) {
                         j.transition(Status::Ready, "渠道未启用，保留草稿");
                     } else if self.target.is_empty() || p.publish_target != self.target {
                         j.transition(
@@ -581,7 +581,7 @@ fn review(job: &mut Job, p: &Plan) {
     job.draft = Some(draft);
     if !reasons.is_empty() {
         job.transition(Status::Blocked, reasons.join(" · "))
-    } else if p.auto_publish {
+    } else if p.publishes_to(&job.platform) {
         job.transition(
             Status::Scheduled,
             if p.shortage() > 0 || p.available() == 0 {
@@ -590,6 +590,8 @@ fn review(job: &mut Job, p: &Plan) {
                 format!("{note}已验收，等待排期")
             },
         )
+    } else if p.auto_publish {
+        job.transition(Status::Ready, format!("{note}已验收，本渠道仅交付草稿"))
     } else {
         job.transition(Status::Ready, format!("{note}已验收，未发布"))
     }

@@ -55,6 +55,14 @@ pub struct Plan {
     pub interval_min: i64,
     #[serde(default)]
     pub auto_publish: bool,
+    // Older clients grant all selected channels. Only a missing field can
+    // select that legacy behavior: null must never widen a narrower grant.
+    #[serde(
+        default,
+        deserialize_with = "explicit_channels",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub publish_platforms: Option<Vec<String>>,
     #[serde(default)]
     pub publish_target: String,
     #[serde(default)]
@@ -69,7 +77,61 @@ pub struct Plan {
     pub request_id: String,
 }
 
+fn explicit_channels<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(input).map(Some)
+}
+
 impl Plan {
+    fn publish_channels(&self) -> &[String] {
+        if self.auto_publish {
+            self.publish_platforms.as_deref().unwrap_or(&self.platforms)
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn publishes_to(&self, platform: &str) -> bool {
+        self.publish_channels().iter().any(|p| p == platform)
+    }
+
+    fn validate_channels(&self, allowed: &[String]) -> Validation<()> {
+        check(
+            !self.platforms.is_empty() && self.platforms.len() <= PLATFORMS.len(),
+            "请选择有效平台",
+        )?;
+        for (i, p) in self.platforms.iter().enumerate() {
+            check(
+                PLATFORMS.contains(&p.as_str()) && !self.platforms[..i].contains(p),
+                "平台未支持或重复",
+            )?;
+        }
+        if !self.auto_publish {
+            return check(
+                self.publish_platforms.is_none(),
+                "仅实发目标可以指定发布渠道",
+            );
+        }
+        let channels = self.publish_channels();
+        check(!channels.is_empty(), "请至少授权一个发布渠道")?;
+        // Consume in order. A duplicate, foreign or reordered channel cannot
+        // silently change the schedule the owner confirmed.
+        let mut selected = self.platforms.iter();
+        for channel in channels {
+            check(
+                selected.any(|p| p == channel),
+                "实发渠道须在所选平台内，按原顺序且不能重复",
+            )?;
+            check(allowed.contains(channel), "该平台未获得自动发布授权")?;
+            check(
+                self.creative.is_empty() || matches!(channel.as_str(), "Telegram" | "Mastodon"),
+                "带素材实发仅支持已授权的 Telegram 和 Mastodon",
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn safe_input(&self) -> bool {
         // Also check material which a particular template might omit.
         let d = Draft {
@@ -133,20 +195,7 @@ impl Plan {
             "排期超出范围",
         )?;
         check(self.request_id.len() <= 128, "请求标识过长")?;
-        check(
-            !self.platforms.is_empty() && self.platforms.len() <= PLATFORMS.len(),
-            "请选择有效平台",
-        )?;
-        for (i, p) in self.platforms.iter().enumerate() {
-            check(
-                PLATFORMS.contains(&p.as_str()) && !self.platforms[..i].contains(p),
-                "平台未支持或重复",
-            )?;
-            check(
-                !self.auto_publish || allowed.contains(p),
-                "该平台未获得自动发布授权",
-            )?;
-        }
+        self.validate_channels(allowed)?;
         check(!self.use_models || models, "尚未配置外部模型")?;
         if self.auto_publish {
             check(
@@ -383,7 +432,7 @@ impl Ledger {
             check(plan.publish_target.is_empty(), "仅实发目标需要发布账号")?;
         }
         check(
-            !plan.auto_publish || !plan.request_id.is_empty(),
+            !plan.auto_publish || !plan.request_id.trim().is_empty(),
             "自动发布必须携带唯一请求标识",
         )?;
 
@@ -402,8 +451,17 @@ impl Ledger {
         };
         self.jobs.push(Job::new(&goal, Kind::Inventory, "", 0));
         self.jobs.push(Job::new(&goal, Kind::Quote, "", 0));
-        for (i, p) in goal.plan.platforms.iter().enumerate() {
-            self.jobs.push(Job::new(&goal, Kind::Content, p, i as i64));
+        let mut slot = 0;
+        for p in &goal.plan.platforms {
+            // All-draft goals retain their suggested calendar. In a mixed
+            // goal, only approved destinations consume publication slots.
+            let mut job = Job::new(&goal, Kind::Content, p, slot);
+            if goal.plan.auto_publish && !goal.plan.publishes_to(p) {
+                job.due_at = 0;
+            } else {
+                slot += 1;
+            }
+            self.jobs.push(job);
         }
         self.log(
             &goal.id,

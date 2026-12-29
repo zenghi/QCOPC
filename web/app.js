@@ -53,6 +53,15 @@ const stamp = (text, tone='quiet') => `<span class="stamp ${tone}">${esc(text)}<
 const statusTag = j => stamp(...(statuses[j.status] || ['未知','quiet']));
 const alertJob = j => ['blocked','unknown'].includes(j.status);
 const finished = j => ['ready','done','published'].includes(j.status);
+// Older automatic goals granted all their channels at creation.
+const liveChannels = g => g.auto_publish ? g.publish_platforms??g.platforms : [];
+const draftChannels = g => g.platforms.filter(p=>!liveChannels(g).includes(p));
+const deliveryMode = (g,p) => liveChannels(g).includes(p)?'已授权实发':'仅草稿';
+function deliverySummary(live,drafts,prompt=''){
+  const approved=live.length?'<span class="liveScope">授权实发 · '+esc(live.join('、'))+'</span>':esc(prompt);
+  const local=drafts.length?'<span>仅草稿 · '+esc(drafts.join('、'))+'</span>':'';
+  return approved+local;
+}
 const taskName = j => j.kind==='content' ? j.platform : j.kind==='inventory'?'库存核对':'报价核算';
 const btn = (action, label, cls='btn', symbol='', id='', attrs='') => `<button type="button" class="${cls}" data-action="${action}" data-id="${esc(id)}" ${attrs}>${symbol?icon(symbol,18):''}${label}</button>`;
 let snapshot = null, selected = '', lastVersion = '', loading = false, changing = false;
@@ -284,6 +293,7 @@ function jobRows(list){
 }
 function agent(g,jobs,events,counts){
   const drafts=jobs.filter(j=>j.kind==='content');
+  const mixed=g.auto_publish&&draftChannels(g).length>0;
   const tasks=[['box','库存核对',jobs.find(j=>j.kind==='inventory')],['wallet','报价核算',jobs.find(j=>j.kind==='quote')],['file','宣发创作',null]];
   const inspected=drafts.filter(j=>j.draft&&['ready','published','publishing','unknown','scheduled'].includes(j.status)).length;
   const flow=`<div class="flow">
@@ -293,7 +303,7 @@ function agent(g,jobs,events,counts){
     <div class="connector">${icon('arrow')}</div>
     <div class="node final">${icon('shield',28)}<b>规则验收</b><small>内容通过 ${inspected} / ${drafts.length}</small></div>
     <div class="connector">${icon('arrow')}</div>
-    <div class="node final">${icon('media',28)}<b>${g.auto_publish?'自动发布':'本地交付'}</b><small>${g.auto_publish?drafts.filter(j=>j.status==='published').length+' 份已发布':inspected+' 份可导出'}</small></div>
+    <div class="node final">${icon('media',28)}<b>${mixed?'分渠道交付':g.auto_publish?'自动发布':'本地交付'}</b><small>${g.auto_publish?drafts.filter(j=>j.status==='published').length+' / '+liveChannels(g).length+' 已发布':inspected+' 份可导出'}</small></div>
   </div>`;
   const filters=[['all','全部',jobs.length],['active','推进中',counts.active],['alert','待处理',counts.pending],['done','完成',counts.done]];
   const shown=jobs.filter(j=>jobFilter==='active'?!alertJob(j)&&!finished(j):jobFilter==='alert'?alertJob(j):jobFilter==='done'?finished(j):true);
@@ -309,7 +319,7 @@ function dataRows(items){
 function rules(g){
   return section(esc(g.title),'target',`<div class="twocol">
     ${dataRows([['商品',g.product],['受众',g.audience||'未填写'],['卖点',g.selling_points||'未填写'],['经营预算',money(g.budget_cents)],['最低毛利率',g.margin_pct+'%']])}
-    ${dataRows([['文案生成',g.node_copy?'节点 AI':g.use_models?'优先调用模型':'本地模板'],['宣发重点',g.campaign_brief||'未填写'],['对外发布',g.auto_publish?'已授权实发':'关闭'],['首条排期',clock(g.start_at||g.created_at)],['渠道间隔',g.interval_min?g.interval_min+' 分钟':'同时'],['宣发平台',g.platforms.join('、')]])}
+    ${dataRows([['文案生成',g.node_copy?'节点 AI':g.use_models?'优先调用模型':'本地模板'],['宣发重点',g.campaign_brief||'未填写'],['授权实发',liveChannels(g).join('、')||'关闭'],['仅交付草稿',draftChannels(g).join('、')||'无'],['首条排期',clock(Math.max(g.start_at,g.created_at))],['渠道间隔',g.interval_min?g.interval_min+' 分钟':'同时']])}
     </div><p class="hint">当前目标的授权和价格在创建时锁定。要变更条件，可沿用资料新建目标。经营预算仅用于记录，工作台不会购买广告。</p>
     <div class="actions">${btn('clone','沿用资料新建','btn primary','copy',g.id)}${goalPause(g)}</div>`)+
     section('自动处理范围','shield',`<div class="notes"><p>模型仅接收公开商品资料。未开启模型时使用本地文案模板。内容经规则检查后交付，无法修复的任务保留在待处理列表。</p>
@@ -319,7 +329,8 @@ function rules(g){
 const mediaColors=['#fb4861','#343948','#27a2d7','#ed6d38','#2b3244','#c87a20','#f54737','#ef8021','#169267','#f8602a','#e87526','#d23939','#ec404b','#b9489e','#394056','#cc651e'];
 const mediaSymbols=['红','抖','B','微','X','a','拼','视','公','快','淘','京','▶','IG','T','批','TG','M'];
 function media(g,jobs){
-  const list=jobs.filter(j=>j.kind==='content').sort((a,b)=>a.due_at-b.due_at);
+  const list=jobs.filter(j=>j.kind==='content').sort((a,b)=>
+    Number(!a.due_at)-Number(!b.due_at)||a.due_at-b.due_at);
   const exportable=list.filter(j=>j.draft);
   const cards=list.map(j=>{
     const i=snapshot.platforms.indexOf(j.platform);
@@ -327,11 +338,11 @@ function media(g,jobs){
       <div class="split"><div class="line"><span class="channel" style="--channel:${mediaColors[i]||'#484ea9'}">${mediaSymbols[i]||'•'}</span><b>${esc(j.platform)}</b></div>${statusTag(j)}</div>
       <div class="mediaCopy"><h3>${esc(j.draft?.title||taskName(j)+' · '+(statuses[j.status]?.[0]||'任务'))}</h3>
         <p class="clamp">${esc(j.draft?.body||j.detail)}</p></div>
-      <div class="split sub">${esc(j.draft?.kind||'文案')}<span class="line">${icon('clock',15)}${clock(j.due_at)}</span></div>
+      <div class="split sub">${g.auto_publish?deliveryMode(g,j.platform):esc(j.draft?.kind||'文案')}${j.due_at?`<span class="line">${icon('clock',15)}${clock(j.due_at)}</span>`:''}</div>
     </button>`;
   }).join('');
-  const mode=g.auto_publish?'自动发布已授权，以下时间为计划发出时间。':'仅生成内容包，以下为建议排期。尚未授权对外发布。';
-  return `<div class="toolbar"><div><h2>${esc(g.product)} · ${list.length} 个渠道</h2><p>${mode}</p></div>${btn('export','导出文案','btn','download','',exportable.length?'':'disabled')}</div>
+  const mode=g.auto_publish?deliverySummary(liveChannels(g),draftChannels(g)):'仅生成内容包，以下为建议排期。尚未授权对外发布。';
+  return `<div class="toolbar"><div><h2>${esc(g.product)} · ${list.length} 个渠道</h2><p class="channelSummary">${mode}</p></div>${btn('export','导出文案','btn','download','',exportable.length?'':'disabled')}</div>
     ${productionPanel(g)}<div class="mediaGrid">${cards}</div>`;
 }
 function quotePrice(g){return Math.max(g.offer_cents||g.price_cents,Math.ceil(g.cost_cents*100/(100-g.margin_pct)))}
@@ -502,11 +513,46 @@ function showCampaignReview(form){
     <p>${esc(data.getAll('platforms').join('、')||'未选渠道')} · ${+data.get('interval')?'间隔 '+fmt(data.get('interval'))+' 分钟':'同一排期'}</p>
     <p class="line">${icon('power',16)}${esc(text+' · '+asset)}</p>`;
 }
+function publishOptions(platforms){
+  if(!snapshot.publishable.length)return '';
+  const options=platforms.filter(p=>snapshot.publishable.includes(p)).map(p=>{
+    const scope=snapshot.publish_scopes[p];
+    return `<label class="check"><input disabled type="checkbox" name="publish_platforms" value="${esc(p)}"><span>${esc(p)}${scope?'<small>'+esc(scope)+'</small>':''}</span></label>`;
+  }).join('');
+  return `<label class="check"><input type="checkbox" name="auto_publish" value="${esc(snapshot.publish_target)}"><span>本次按渠道授权自动发布<small>可授权 · ${esc(snapshot.publishable.join('、'))}</small></span></label>
+    <fieldset class="publishOptions" hidden>
+      <legend>实发账号 · ${esc(snapshot.publish_target.split('#')[0])}</legend>
+      <p>只向勾选的渠道发布，草稿不占排期。</p>
+      ${options}<p class="channelSummary" role="status"></p>
+    </fieldset>`;
+}
+function updatePublishOptions(form,enabling){
+  const panel=form.querySelector('.publishOptions');
+  if(!panel)return;
+  const data=new FormData(form);
+  panel.hidden=!data.has('auto_publish');
+  const channels=data.getAll('platforms');
+  const eligible=channels.filter(p=>snapshot.publishable.includes(p));
+  const available=eligible.filter(p=>!data.get('creative')||mediaChannel(p));
+  const live=[];
+  for(const input of panel.querySelectorAll('input')){
+    input.disabled=panel.hidden||!available.includes(input.value);
+    input.parentElement.hidden=input.disabled;
+    // Only suggest a sole destination on explicit opt-in. Subsequent channel
+    // or asset changes may remove grants but must never add one.
+    if(input.disabled)input.checked=false;
+    else if(enabling)input.checked=available.length===1;
+    if(input.checked)live.push(input.value);
+  }
+  const drafts=channels.filter(p=>!live.includes(p));
+  const prompt=available.length?'请勾选实发渠道。':'当前没有可实发的渠道，请调整渠道或素材。';
+  const hint=eligible.length>available.length?'<span>带素材实发仅支持 Telegram 和 Mastodon。</span>':'';
+  panel.querySelector('[role=status]').innerHTML=deliverySummary(live,drafts,prompt)+hint;
+}
 function createForm(g={},repeat=false){
   const selectedPlatforms=g.platforms||snapshot.platforms.slice(0,7);
   const platforms=repeat?[...new Set([...selectedPlatforms,...snapshot.platforms])]:snapshot.platforms;
   const modelOption=snapshot.models.length?`<label class="check"><input type="checkbox" name="use_models">使用已配置模型处理公开商品资料</label>`:'';
-  const publishOption=snapshot.publishable.length?`<p>实发账号 · ${esc(snapshot.publish_target.split('#')[0])} ／ ${esc(snapshot.publishable.join('、'))}</p><label class="check"><input type="checkbox" name="auto_publish" value="${esc(snapshot.publish_target)}">授权所选渠道按排期自动发布</label>`:'';
   const brief=field('campaign_brief','本次宣发重点（公开）','','maxlength="200" placeholder="例如 面向通勤人群，突出轻便易携" '+(repeat?'required':''),true);
   openSheet(repeat?'为已有商品发起宣发':'新建经营目标',`<form id="create" data-request="${uid()}">
     ${repeat?brief+'<div class="campaignReview"></div><details class="campaignEdit"><summary>编辑商品、库存、渠道、排期和工具</summary>':
@@ -534,7 +580,7 @@ function createForm(g={},repeat=false){
       ${amount('interval','渠道间隔（分钟）',g.interval_min??60,10080,'1')}
     </div>
     ${modelOption}${fleetChoices()}
-    ${repeat?'</details>':''}${publishOption}
+    ${repeat?'</details>':''}${publishOptions(platforms)}
     <p class="hint">${snapshot.paused?'当前全局暂停，创建后等待恢复。':''}${repeat?'请核对沿用的资料和库存。':''}默认仅交付内容。公开商品资料和宣发重点可发给已授权的设备与模型，外部 AI 可能计费。模板按商品资料生成。</p>
     <button class="btn primary block" type="submit">${icon('play',17)}创建并派工</button>
     </form>`,true);
@@ -562,13 +608,22 @@ async function submitGoal(form){
   if(!config.platforms.length)return warn('请选择至少一个宣发渠道。');
   if(config.reserved>config.stock)return warn('预留量不能大于库存。');
   if(config.auto_publish){
-    if(config.creative&&!mediaChannels(config.platforms))return warn('带素材的实发目标仅支持 Telegram 和 Mastodon。');
     config.publish_target=data.get('auto_publish');
     if(config.publish_target!==snapshot.publish_target)return warn('账号配置已变更，请重新打开表单。');
-    if(config.platforms.some(p=>!snapshot.publishable.includes(p)))return warn('请仅勾选白名单内渠道，或关闭自动发布。');
-    const when=config.start_at?clock(config.start_at):'现在';
-    const destinations=config.platforms.map(p=>snapshot.publish_scopes[p]).filter(Boolean).join('、');
-    if(!confirm(`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」的内容到 ${config.platforms.join('、')}？\n${destinations?"目标 "+destinations+"\n":""}首条排期为${when}，间隔 ${config.interval_min} 分钟。${config.creative?"素材制作结束后不再单独审图。":""}通过质检后将自动发出，已提交的操作无法撤回。`))return;
+    config.publish_platforms=data.getAll('publish_platforms');
+    if(!config.publish_platforms.length)return warn('请勾选至少一个实发渠道，或关闭自动发布。');
+    if(config.publish_platforms.some(p=>!config.platforms.includes(p)||!snapshot.publishable.includes(p)))return warn('渠道配置已变更，请重新打开表单。');
+    if(config.creative&&!config.publish_platforms.every(mediaChannel))return warn('带素材实发仅支持 Telegram 和 Mastodon。');
+    const now=Math.floor(Date.now()/1000);
+    const destinations=config.publish_platforms.map((p,i)=>{
+      const time=Math.max(now,config.start_at)+i*config.interval_min*60;
+      return [p,snapshot.publish_scopes[p],time===now?'现在':clock(time)].filter(Boolean).join(' · ');
+    });
+    const drafts=draftChannels(config);
+    if(!confirm([`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」？`,
+      '实发排期（预计）',...destinations,drafts.length?'仅草稿 · '+drafts.join('、'):'',
+      config.creative?'素材制作结束后不再单独审图。':'','通过质检后将自动发出，已提交的操作无法撤回。'
+    ].filter(Boolean).join('\n')))return;
   }
   const source=data.get('source');
   if(source?.size&&['poster','video'].includes(config.creative)){
@@ -603,7 +658,7 @@ function jobSheet(id){
       ${editable?'<button type="submit" class="btn primary">保存并复验</button>':''}</div></form>`:'';
   openSheet(taskName(j),`<div class="split"><b>${esc(goal?.title)}</b>${statusTag(j)}</div>
     <p class="hint">${esc(j.detail)}</p>
-    ${dataRows([['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)],...(draft?[['排期',clock(j.due_at)]]:[]),...(j.receipt?[['回执',j.receipt]]:[])])}
+    ${dataRows([['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)],...(j.kind==='content'?[['交付方式',deliveryMode(goal,j.platform)]]:[]),...(draft&&j.due_at?[[goal.auto_publish?'排期':'建议排期',clock(j.due_at)]]:[]),...(j.receipt?[['回执',j.receipt]]:[])])}
     ${receipt}${box}${!goal.order&&j.kind!=='content'?btn('stock','更新库存','btn block primary','box',goal.id):!draft&&alertJob(j)?btn('clone','沿用资料新建目标','btn block','copy',goal.id):''}`);
 }
 function editStock(id){
@@ -611,7 +666,7 @@ function editStock(id){
   if(!g||g.order)return warn('此目标已不可修改库存。');
   openSheet('更新库存',`<form id="stock" data-id="${esc(id)}"><b>${esc(g.product)}</b>
     <div class="formgrid">${amount('stock','现有库存（件）',g.stock,1000000,'1')}${amount('reserved','已预留（件）',g.reserved,1000000,'1')}</div>
-    <p class="hint">仅更新此目标的库存记录，系统会自动复核库存与报价。${g.auto_publish?'核对通过后，未发出的内容将按排期自动发布。':''}</p>
+    <p class="hint">仅更新此目标的库存记录，系统会自动复核库存与报价。${g.auto_publish?'核对通过后，'+esc(liveChannels(g).join('、'))+' 的待发布内容将按排期自动发出。':''}</p>
     <button type="submit" class="btn primary block">更新并复核</button></form>`);
 }
 function showOrder(action){
@@ -629,7 +684,8 @@ function exportDrafts(){
   const g=getGoal();
   const text=getJobs().filter(j=>j.draft).map(j=>{
     const d=j.draft;
-    return [j.platform+' · '+(statuses[j.status]?.[0]||'未知状态')+' · '+clock(j.due_at),d.kind,d.title,d.body,'素材要求　'+d.asset,j.receipt?'回执　'+j.receipt:''].join('\n\n');
+    const header=[j.platform,deliveryMode(g,j.platform),statuses[j.status]?.[0]||'未知状态',j.due_at&&clock(j.due_at)].filter(Boolean).join(' · ');
+    return [header,d.kind,d.title,d.body,'素材要求　'+d.asset,j.receipt?'回执　'+j.receipt:''].join('\n\n');
   }).join('\n────────────\n\n');
   saveText(g.product,text);
 }
@@ -680,7 +736,7 @@ document.addEventListener('submit',event=>{
       const job=snapshot.jobs.find(j=>j.id===f.dataset.id);
       if(!job||!['blocked','ready'].includes(job.status)){warn('任务状态已变化，请重新查看。');return}
       const g=snapshot.goals.find(g=>g.id===job.goal_id);
-      if(g.auto_publish&&!confirm('复验通过后会按排期自动发布到'+job.platform+'。是否继续？'))return;
+      if(liveChannels(g).includes(job.platform)&&!confirm('复验通过后会按排期自动发布到'+job.platform+'。是否继续？'))return;
       act('jobs/'+idPath(job.id)+'/draft',Object.fromEntries(form.entries()),'已提交复验');break;
     }
     case 'resolve':
@@ -689,6 +745,10 @@ document.addEventListener('submit',event=>{
 });
 document.addEventListener('change',event=>{
   if(event.target.id==='goal-picker'){selected=event.target.value;jobFilter='all';render()}
+  const {form,name}=event.target;
+  if(form?.id==='create'&&['auto_publish','platforms','publish_platforms','creative'].includes(name)){
+    updatePublishOptions(form,name==='auto_publish');
+  }
 });
 document.addEventListener('click',event=>{
   const el=event.target.closest('[data-action]');

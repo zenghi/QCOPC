@@ -132,6 +132,33 @@ class Pairing(unittest.TestCase):
         self.assertEqual(self.call("/state")["fleet"]["tasks"][0]["expires"] -
                          self.call("/state")["fleet"]["tasks"][0]["updated_at"], 180)
 
+    def test_host_restarts_fence_leases_without_blaming_the_paired_tool(self):
+        self.pair(limit=3)
+        self.call("/goals", smoke.plan(platforms=["微博"], node_copy=True))
+        request = dict(capabilities=["copy"], heartbeat=True)
+        leases = set()
+        for attempt in range(1, 4):
+            task = self.call("/node/claim", request, "paired")["task"]
+            self.assertIsNotNone(task)
+            self.assertNotIn(task["lease"], leases)
+            leases.add(task["lease"])
+            fleet.stop(self.host.srv)
+            self.host.start()
+            old = {k: task[k] for k in ("id", "lease")}
+            self.call("/node/heartbeat", old, "paired", 400)
+            self.call("/node/finish", dict(old, draft=task["draft"]), "paired", 400)
+            pool = self.call("/state")["fleet"]
+            node, = [item for item in pool["nodes"] if item["paired"]]
+            self.assertEqual((node["today"], node["score"]["failed"]), (attempt, 0))
+            tool = node["score"]["tools"]["copy"]
+            self.assertEqual((tool["failed"], tool["streak"], tool["cooling"]), (0, 0, False))
+            work, = pool["tasks"]
+            self.assertEqual((work["id"], work["attempts"]), (task["id"], attempt))
+            self.assertEqual(work["state"], "queued" if attempt < 3 else "fallback")
+        self.assertIsNone(self.call("/node/claim", request, "paired")["task"])
+        self.host.wait(lambda s: s["jobs"][-1]["status"] == "ready")
+        self.assertFalse(self.host.posts)
+
     def test_failed_review_rotates_models_only_between_paid_slots(self):
         self.pair(limit=2)
         self.call("/goals", smoke.plan(platforms=["微博"], node_copy=True))

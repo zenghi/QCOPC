@@ -20,6 +20,35 @@ pub(crate) const WRITE_FAILED: &str = "写入失败，本次变更未生效";
 const FULL: &str =
     "工作台容量不足，本次新增未保存。请联系管理员备份并归档历史数据。已有任务仍可收尾或紧急暂停。";
 
+// Older hosts silently ignore unknown fields on a flattened goal, and
+// would interpret auto_publish as approval of ALL its channels. Enclose
+// the ledger on the first explicit channel grant so those hosts refuse
+// to open it. Legacy ledgers keep their original representation.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Snapshot<T> {
+    #[serde(rename = "qcopc.v2")]
+    V2(T),
+}
+
+fn encode(ledger: &Ledger) -> serde_json::Result<String> {
+    if ledger
+        .goals
+        .iter()
+        .any(|g| g.plan.publish_platforms.is_some())
+    {
+        serde_json::to_string(&Snapshot::V2(ledger))
+    } else {
+        serde_json::to_string(ledger)
+    }
+}
+
+fn decode(text: &str) -> serde_json::Result<Ledger> {
+    match serde_json::from_str::<Snapshot<Ledger>>(text) {
+        Ok(Snapshot::V2(ledger)) => Ok(ledger),
+        Err(_) => serde_json::from_str(text),
+    }
+}
+
 fn at_capacity(next: &Ledger, bytes: usize, limit: usize) -> bool {
     if bytes > limit {
         return true;
@@ -71,7 +100,7 @@ impl Store {
             .optional()?;
         let state = match text {
             None => Ledger::default(),
-            Some(t) => serde_json::from_str(&t).context("数据库格式无效，保留原文件并停止")?,
+            Some(t) => decode(&t).context("数据库格式无效或版本不兼容，保留原文件并停止")?,
         };
         Ok(Self {
             inner: Mutex::new((conn, state)),
@@ -92,7 +121,7 @@ impl Store {
         let mut guard = self.inner.lock().expect("ledger lock poisoned");
         let mut next = guard.1.clone();
         let result = f(&mut next)?;
-        let text = serde_json::to_string(&next).map_err(|_| "存储序列化失败")?;
+        let text = encode(&next).map_err(|_| "存储序列化失败")?;
         // Check the prospective state under the writer lock, after the command
         // has resolved idempotency and before persisting any side effects.
         if (next.goals.len() > guard.1.goals.len()
@@ -131,6 +160,33 @@ mod tests {
             kind: "文档".into(),
             brief: "整理已给出的内容".into(),
         }
+    }
+
+    #[test]
+    fn scoped_grants_require_a_host_that_understands_channel_consent() {
+        let mut ledger = Ledger::default();
+        let allowed = vec!["微博".into(), "X".into()];
+        let mut old = plan("all");
+        old.platforms.clone_from(&allowed);
+        old.auto_publish = true;
+        old.publish_target = "brand".into();
+        ledger.create(old.clone(), "", &allowed, "brand").unwrap();
+        let legacy = encode(&ledger).unwrap();
+        assert_eq!(legacy, serde_json::to_string(&ledger).unwrap());
+        let mut restored = decode(&legacy).unwrap();
+        assert!(restored.goals[0].plan.publishes_to("X"));
+
+        old.request_id = "subset".into();
+        old.publish_platforms = Some(vec!["微博".into()]);
+        restored.create(old, "", &allowed, "brand").unwrap();
+        let scoped = encode(&restored).unwrap();
+        // The previous reader expects the raw Ledger at the root.
+        assert!(serde_json::from_str::<Ledger>(&scoped).is_err());
+        let state = decode(&scoped).unwrap();
+        assert!(state.goals[0].plan.publishes_to("微博"));
+        assert!(!state.goals[0].plan.publishes_to("X"));
+        assert!(state.goals[1].plan.publishes_to("X"));
+        assert!(decode(&scoped.replace("qcopc.v2", "qcopc.future")).is_err());
     }
 
     #[test]

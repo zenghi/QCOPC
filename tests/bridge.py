@@ -176,6 +176,56 @@ class BridgeTest(unittest.TestCase):
         with self.lock:
             return [(data, key, at) for dest, data, key, at in self.calls if dest == path]
 
+    def test_publish_scope_validation_and_live_only_spacing(self):
+        self.api("/pause", {"paused": True})
+        plan = smoke.plan(platforms=CHANNELS, auto_publish=True, publish_target=self.target)
+        mixed = {**plan, "platforms": ["抖音", "微博", "小红书", "X"]}
+        # Even when every platform is allowed, malformed consent must never
+        # fall back to the legacy "publish all selected" behavior.
+        for scope in (None, [], ["微博", "微博"], ["X", "微博"], ["unknown"]):
+            with self.subTest(scope=scope):
+                self.api("/goals", {**plan, "publish_platforms": scope}, reject=True)
+        self.api("/goals", {**plan, "platforms": ["微博"], "publish_platforms": ["X"]}, reject=True)
+        self.api("/goals", smoke.plan(platforms=CHANNELS, publish_platforms=["X"]), reject=True)
+        self.api("/goals", mixed, reject=True)
+        self.api("/goals", {**mixed, "publish_platforms": ["抖音"]}, reject=True)
+        self.api("/goals", {**mixed, "publish_platforms": ["微博"], "publish_target": "stale"}, reject=True)
+        self.assertFalse(self.api("/state")["goals"])
+
+        due = int(time.time()) + 3600
+        state = self.api("/goals", {**mixed, "publish_platforms": CHANNELS,
+                                    "start_at": due, "interval_min": 7})
+        self.assertEqual({p: j["due_at"] for p, j in content(state).items()},
+                         {"抖音": 0, "微博": due, "小红书": 0, "X": due + 420})
+        self.assertFalse(self.calls_to(PUBLISH))
+
+    def test_mixed_goal_keeps_unselected_channels_local_after_restart(self):
+        # X is on the server allowlist but not authorized for this specific goal.
+        request = smoke.plan(platforms=["X", "微博", "小红书"], auto_publish=True,
+                             publish_target=self.target, publish_platforms=["微博"])
+        goal = self.api("/goals", request)["goals"][0]
+        self.api("/goals", {**request, "publish_platforms": ["X", "微博"]}, reject=True)
+        state = self.wait_for(lambda s: content(s)["微博"]["status"] == "published"
+                              and all(content(s)[p]["status"] == "ready" for p in ("X", "小红书")))
+        jobs = content(state)
+        self.assertEqual(jobs["微博"]["receipt"], RECEIPT)
+        self.api("/pause", {"paused": True})
+        revision = {**jobs["X"]["draft"], "body": GOOD_TEXT}
+        self.api(f"/jobs/{jobs['X']['id']}/draft", revision)
+        self.api(f"/goals/{goal['id']}/stock", {"stock": 850, "reserved": 200})
+        self.stop()
+        self.start()
+        self.assertEqual(self.api("/state")["goals"][0]["publish_platforms"], ["微博"])
+        self.assertEqual([g["id"] for g in self.api("/goals", request)["goals"]], [goal["id"]])
+        self.api("/pause", {"paused": False})
+        state = self.wait_for(lambda s: all(j["status"] in ("done", "ready", "published")
+                                            for j in s["jobs"]))
+        self.assertEqual(content(state)["X"]["draft"], revision)
+        self.assertEqual({p: j["status"] for p, j in content(state).items()},
+                         {"X": "ready", "微博": "published", "小红书": "ready"})
+        self.assertEqual([(post["platform"], key) for post, key, _ in self.calls_to(PUBLISH)],
+                         [("微博", jobs["微博"]["id"])])
+
     def test_routing_review_schedule_and_owner_resolution(self):
         initial = self.api("/state")
         self.assertEqual(initial["models"], ["主模型", "备用模型"])

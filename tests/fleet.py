@@ -335,6 +335,89 @@ class Fleet(unittest.TestCase):
         self.assertEqual(replacement['id'], task['id'])
         self.assertNotEqual(replacement['lease'], task['lease'])
 
+    def test_flexible_worker_keeps_both_videos_schedulable(self):
+        stop(self.srv)
+        self.regs = {"a": ["copy", "video"], "b": ["copy"], "studio": ["video"]}
+        self.limits = {name: 1 for name in self.regs}
+        self.start()
+        for name in self.regs:
+            self.assertIsNone(self.claim(name))
+
+        # Both tools have two bidders. Taking the oldest task on A would
+        # exhaust its daily quota and strand a video while B sits idle.
+        self.call("/goals", smoke.plan(node_copy=True, platforms=["微博"]))
+        for _ in range(2):
+            self.call("/goals", smoke.plan(creative="video", platforms=["微博"]))
+        ids = []
+        for name, expected in [("a", "video"), ("b", "copy"), ("studio", "video")]:
+            task = self.claim(name)
+            self.assertIsNotNone(task)
+            self.assertEqual(task["capability"], expected)
+            ids.append(task["id"])
+        self.assertEqual(len(set(ids)), 3)
+        state = self.call("/state")["fleet"]
+        self.assertTrue(all(node["today"] == 1 for node in state["nodes"]))
+        self.assertTrue(all(task["state"] == "running" for task in state["tasks"]))
+
+    def test_mixed_campaign_saves_the_last_render_slot_while_waiting_for_art(self):
+        stop(self.srv)
+        self.regs = {"a": ["copy", "poster"], "b": ["copy"], "gpu": ["illustrate"]}
+        self.limits = {"a": 1, "b": 2, "gpu": 1}
+        self.bridge_env = {"QCO_PUBLISH_ALLOWLIST": "X,Telegram", "QCO_PUBLISH_SCOPES":
+                           json.dumps({"X": "x:98765", "Telegram": "tg:123:-456:0"})}
+        self.start()
+        for name in self.regs:
+            self.assertIsNone(self.claim(name))
+        goal = smoke.plan(platforms=["X", "Telegram"], creative="ai_poster", node_copy=True,
+                          auto_publish=True, publish_target=self.target, publish_platforms=["Telegram"])
+        # X may receive text, never the media in this campaign.
+        self.call("/goals", dict(goal, publish_platforms=["X"]), status=400)
+        self.call("/goals", goal)
+        image = self.claim("gpu")
+        self.assertEqual(image["capability"], "illustrate")
+        # Rendering isn't runnable yet. Only A can render, while B has enough
+        # remaining credit for both texts. Do not spend A's slot on copy.
+        self.assertIsNone(self.claim("a"))
+        for platform in goal["platforms"]:
+            task = self.claim("b")
+            self.assertEqual(task["platform"], platform)
+            self.assertNotIn("publish_platforms", task)
+            self.call("/node/finish", {k: task[k] for k in ("id", "lease", "draft")}, "b")
+        self.assertFalse(self.posts)
+        raw = base64.b64encode(png()).decode()
+        self.call("/node/finish", dict(id=image["id"], lease=image["lease"], data_base64=raw), "gpu")
+        poster = self.claim("a")
+        self.assertEqual((poster["capability"], poster["source_base64"]), ("poster", raw))
+        self.call("/node/finish", dict(id=poster["id"], lease=poster["lease"], data_base64=raw), "a")
+        state = self.wait(lambda s: [j["status"] for j in s["jobs"] if j["kind"] == "content"]
+                          == ["ready", "published"])
+        self.assertEqual({n["name"]: n["today"] for n in state["fleet"]["nodes"]}, self.limits)
+        self.assertTrue(all(t["state"] == "done" for t in state["fleet"]["tasks"]))
+        self.assertEqual([p["platform"] for p in self.posts], ["Telegram"])
+
+    def test_busy_specialist_can_finish_the_backlog_with_its_remaining_quota(self):
+        stop(self.srv)
+        self.regs = {"a": ["copy", "video"], "b": ["copy"], "studio": ["video"]}
+        self.limits = {"a": 1, "b": 2, "studio": 1}
+        self.start()
+        for name in self.regs:
+            self.assertIsNone(self.claim(name))
+        self.call("/goals", smoke.plan(node_copy=True, platforms=["微博", "小红书"]))
+        for _ in range(2):
+            self.call("/goals", smoke.plan(creative="video", platforms=["微博"]))
+        first = self.claim("b")
+        self.assertEqual(first["capability"], "copy")
+        self.assertIsNone(self.claim("b"))
+        # B is busy but can take the second copy later. Spending A's last
+        # credit on that copy would leave just one slot for two videos.
+        self.assertEqual(self.claim("a")["capability"], "video")
+        self.assertEqual(self.claim("studio")["capability"], "video")
+        self.call("/node/finish", dict(id=first["id"], lease=first["lease"],
+                                       draft=first["draft"]), "b")
+        second = self.claim("b")
+        self.assertEqual(second["capability"], "copy")
+        self.assertNotEqual(first["id"], second["id"])
+
     def test_successful_worker_does_not_starve_equally_reliable_peers(self):
         self.call('/pause', {'paused':True})
         self.call('/goals', smoke.plan(node_copy=True, platforms=["微博","小红书","抖音","淘宝"]))
