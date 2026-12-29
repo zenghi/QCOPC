@@ -641,6 +641,29 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
 }
 
+/// Retry-After uses either delay-seconds or an HTTP date. Drivers store
+/// whole seconds, so round up to avoid spending a retry a fraction early.
+/// Multiple values cannot shorten a longer valid wait, even on overflow.
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap, now: i64) -> Option<i64> {
+    use time::{format_description::well_known::Rfc2822, OffsetDateTime};
+    headers
+        .get_all(reqwest::header::RETRY_AFTER)
+        .iter()
+        .filter_map(|v| {
+            let s = v.to_str().ok()?.trim();
+            let delay = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                s.parse::<i64>().unwrap_or(i64::MAX)
+            } else {
+                OffsetDateTime::parse(s, &Rfc2822)
+                    .ok()?
+                    .unix_timestamp()
+                    .saturating_sub(now)
+            };
+            Some(delay.max(1).saturating_add(1))
+        })
+        .max()
+}
+
 async fn read_json<T: DeserializeOwned>(response: Response) -> Option<T> {
     serde_json::from_slice(&read_body(response).await?).ok()
 }

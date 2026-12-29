@@ -1,6 +1,6 @@
 //! Resolve lost acknowledgements from an isolated local publication journal.
 //! No draft, credential, or write request ever leaves this reader.
-use super::{Engine, Job, Ledger, SimReceiptCheck, Status, Validation};
+use super::{Engine, Job, Ledger, SimReceiptCheck, SimReceiptResult, Status, Validation};
 use crate::{connectors::read_body, content::SIM_BLOG, domain::now};
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ pub(super) fn prepare(payload: &Value, expires: i64) -> SimReceiptCheck {
         sent_at: now(),
         expires,
         attempts: 0,
+        throttled: false,
         retry_at: 0,
     }
 }
@@ -78,7 +79,7 @@ pub(super) fn acknowledgement(
 
 enum Outcome {
     Found(Receipt),
-    Retry,
+    Retry(Option<i64>),
     Invalid,
 }
 
@@ -93,11 +94,16 @@ impl Lookup {
             return Outcome::Invalid;
         };
         let Ok(response) = get.send().await else {
-            return Outcome::Retry;
+            return Outcome::Retry(None);
         };
         match response.status().as_u16() {
             200 => {}
-            404 | 408 | 429 | 500..=599 => return Outcome::Retry,
+            404 | 408 | 429 | 500..=599 => {
+                let received = now();
+                let until = crate::connectors::retry_after(response.headers(), received)
+                    .map(|delay| received.saturating_add(delay));
+                return Outcome::Retry(until);
+            }
             _ => return Outcome::Invalid,
         }
         let Some(body) = read_body(response).await else {
@@ -141,17 +147,32 @@ impl Engine {
     }
 
     pub(super) fn receipt_progress(&self, ledger: &Ledger, job: &Job, t: i64) -> Option<Value> {
-        let check = job.sim_check.as_ref()?;
         if !self.referral_simulation || job.status != Status::Unknown {
             return None;
         }
-        let status = if check.attempts >= LIMIT && t >= check.retry_at {
-            CheckState::Stopped
+        if let Some(result) = job.sim_result {
+            let (phase, attempts) = match result {
+                SimReceiptResult::Conflict(n) => ("conflict", n),
+                SimReceiptResult::Unavailable => ("unavailable", LIMIT),
+                SimReceiptResult::Recovered => return None,
+            };
+            return Some(json!({"attempts":attempts,"limit":LIMIT,"phase":phase,
+                "retry_at":0,"status":CheckState::Stopped}));
+        }
+        let check = job.sim_check.as_ref()?;
+        let mut status = self.receipt_state(ledger, job, t);
+        let phase = if check.attempts >= LIMIT && t >= check.retry_at {
+            status = CheckState::Stopped;
+            "unavailable"
+        } else if check.throttled {
+            "throttled"
         } else {
-            self.receipt_state(ledger, job, t)
+            "lookup"
         };
-        Some(json!({"attempts":check.attempts, "limit":LIMIT,
-            "retry_at":check.retry_at, "status":status}))
+        Some(
+            json!({"attempts":check.attempts, "limit":LIMIT, "phase":phase,
+            "retry_at":check.retry_at, "status":status}),
+        )
     }
 
     // Consume a bounded attempt durably before I/O. Restart cannot multiply
@@ -188,6 +209,7 @@ impl Engine {
                 return Ok(None);
             }
             check.attempts += 1;
+            check.throttled = false;
             check.retry_at = t + (2 << check.attempts);
             Ok(Some(Lookup {
                 job: id,
@@ -200,36 +222,59 @@ impl Engine {
         self.store.change(|l| {
             let Some(i) = l.jobs.iter().position(|j| {
                 j.id == query.job
+                    && j.status == Status::Unknown
+                    && j.receipt.is_empty()
                     && j.sim_check.as_ref() == Some(&query.check)
-                    && self.receipt_state(l, j, now()) == CheckState::Pending
             }) else {
                 return Ok(());
             };
-            let receipt = match outcome {
-                Outcome::Found(r)
-                    if r.published_at <= l.jobs[i].updated_at
-                        && r.published_at >= l.jobs[i].due_at
-                        && !l.jobs.iter().any(|j| j.receipt == r.receipt_id) =>
-                {
-                    Some(r)
-                }
-                Outcome::Retry if query.check.attempts < LIMIT => return Ok(()),
-                _ => None,
-            };
+            // Even a pause during the GET must preserve a rate limit or
+            // rejection. Only a still-authorized positive result can publish.
+            let permitted = self.receipt_state(l, &l.jobs[i], now()) == CheckState::Pending;
+            let unique = !matches!(&outcome, Outcome::Found(r)
+                if l.jobs.iter().any(|j| j.receipt == r.receipt_id));
             let job = &mut l.jobs[i];
+            let level =
+                match outcome {
+                    Outcome::Retry(until) if query.check.attempts < LIMIT => {
+                        if let (Some(check), Some(at)) = (&mut job.sim_check, until) {
+                            check.retry_at = check.retry_at.max(at);
+                            check.throttled = true;
+                        }
+                        // Do not transition or change updated_at. It bounds the
+                        // original publication time, even after a long wait.
+                        return Ok(());
+                    }
+                    Outcome::Retry(_) => {
+                        job.sim_result = Some(SimReceiptResult::Unavailable);
+                        job.transition(
+                            Status::Unknown,
+                            "回执服务连续三次不可用，保留待核支付。请核对原渠道记录，禁止重发",
+                        );
+                        "warn"
+                    }
+                    Outcome::Found(r)
+                        if unique
+                            && r.published_at <= job.updated_at
+                            && r.published_at >= job.due_at =>
+                    {
+                        if !permitted {
+                            return Ok(());
+                        }
+                        job.receipt = r.receipt_id;
+                        job.sim_published_at = Some(r.published_at);
+                        job.sim_result = Some(SimReceiptResult::Recovered);
+                        job.transition(Status::Published, "已只读核实模拟发布回执，未重新发布");
+                        "ok"
+                    }
+                    _ => {
+                        job.sim_result = Some(SimReceiptResult::Conflict(query.check.attempts));
+                        job.transition(Status::Unknown,
+                        "回执证据冲突或查询被拒，已停止查询。请核对原稿、发布时间及授权，禁止重发");
+                        "warn"
+                    }
+                };
             job.sim_check = None;
-            let level = if let Some(r) = receipt {
-                job.receipt = r.receipt_id;
-                job.sim_published_at = Some(r.published_at);
-                job.transition(Status::Published, "已只读核实模拟发布回执，未重新发布");
-                "ok"
-            } else {
-                job.transition(
-                    Status::Unknown,
-                    "模拟发布回执未能核实，已停止查询，禁止重发",
-                );
-                "warn"
-            };
             let (goal, detail) = (job.goal_id.clone(), job.detail.clone());
             l.log(&goal, detail, level);
             Ok(())

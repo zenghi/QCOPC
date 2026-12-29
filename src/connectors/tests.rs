@@ -452,3 +452,28 @@ fn receipt_lookup_stays_on_the_simulator_and_omits_publish_credentials() {
     assert!(!request.headers().contains_key(AUTHORIZATION));
     assert!(!request.headers().contains_key("cookie"));
 }
+
+#[test]
+fn retry_after_waits_from_receipt_and_never_wraps_or_shortens() {
+    let mut headers = HeaderMap::new();
+    let now = 784111757; // Sun, 06 Nov 1994 08:49:17 GMT
+    assert_eq!(retry_after(&headers, now), None);
+    for value in ["", "-1", "20.5", "tomorrow"] {
+        headers.append("retry-after", HeaderValue::from_static(value));
+    }
+    assert_eq!(retry_after(&headers, now), None);
+    headers.append("retry-after", HeaderValue::from_static("20"));
+    assert_eq!(retry_after(&headers, now), Some(21));
+    headers.append(
+        "retry-after",
+        HeaderValue::from_static("Sun, 06 Nov 1994 08:49:47 GMT"),
+    );
+    assert_eq!(retry_after(&headers, now), Some(31));
+    headers.append("retry-after", HeaderValue::from_static("1"));
+    assert_eq!(retry_after(&headers, now), Some(31));
+    headers.append(
+        "retry-after",
+        HeaderValue::from_static("99999999999999999999"),
+    );
+    assert_eq!(retry_after(&headers, now), Some(i64::MAX));
+}

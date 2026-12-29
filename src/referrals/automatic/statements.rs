@@ -9,10 +9,7 @@ use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
-use time::{
-    format_description::well_known::{Rfc2822, Rfc3339},
-    OffsetDateTime,
-};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 fn checksum(data: &[u8]) -> String {
     digest(&SHA256, data)
@@ -204,21 +201,7 @@ impl Request {
             .await
             .map_err(|_| 1)?;
         if response.status() != reqwest::StatusCode::OK {
-            let delay = response
-                .headers()
-                .get("Retry-After")
-                .and_then(|value| {
-                    let s = value.to_str().ok()?;
-                    s.parse::<i64>().ok().or_else(|| {
-                        OffsetDateTime::parse(s, &Rfc2822)
-                            .ok()
-                            .map(|d| d.unix_timestamp() - now())
-                    })
-                })
-                .unwrap_or(1);
-            // Retry-After is measured from receipt, not the start of the
-            // current (truncated) wall-clock second.
-            return Err(delay.max(1).saturating_add(1));
+            return Err(crate::connectors::retry_after(response.headers(), now()).unwrap_or(2));
         }
         let raw = read_body(response).await.ok_or(1)?;
         self.decode(&raw, engine).ok_or(1)

@@ -1,6 +1,7 @@
 """Recovery of loopback mock posts and their original mobile buyer links."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from email.utils import formatdate
 import hashlib
 import http.client
 import json
@@ -187,9 +188,9 @@ class PublisherRecovery(unittest.TestCase):
     def test_expiry_during_delivery_stops_retry(self):
         self.interrupted("expire")
 
-    def start_lost(self, faults=(), **plan):
+    def start_lost(self, faults=(), *, handler=LostAck, **plan):
         h = self.h
-        h.mock.RequestHandlerClass = LostAck
+        h.mock.RequestHandlerClass = handler
         h.drop_all = True
         state = h.api("/goals", h.plan(**plan))
         goal = state["goals"][0]
@@ -419,6 +420,129 @@ class PublisherRecovery(unittest.TestCase):
         self.assertCountEqual(h.receipt_calls, [absent, recovered] * 3)
         self.assertEqual([row["source"] for row in h.report()["sources"]], ["sim-"+recovered])
         self.assertFalse(h.report()["orders"])
+
+    def test_inflight_rate_limit_survives_pause_and_cannot_extend_authority(self):
+        h = self.h
+
+        class PauseThenLimit(LostAck):
+            def reply(self, data):
+                if not self.path.startswith("/sim/receipts/"):
+                    return super().reply(data)
+                # Pause after the GET was issued, before its headers arrive.
+                h.api("/pause", {"paused": True})
+                self.send_response(429)
+                self.send_header("Retry-After", "12")
+                self.end_headers()
+
+        cutoff = int(time.time()) + 10
+        key = self.start_lost(handler=PauseThenLimit, publish_until=cutoff)
+
+        def check(state):
+            job = next(j for j in state["jobs"] if j["id"] == key)
+            return job.get("receipt_check", {})
+
+        paused = h.wait_for(lambda s: check(s).get("phase") == "throttled")
+        self.assertEqual(check(paused)["status"], "paused")
+        earliest = check(paused)["retry_at"]
+        self.assertGreater(earliest, cutoff)
+        h.api("/pause", {"paused": False})
+        time.sleep(max(0, earliest + 1 - time.time()))
+        state = h.api("/state")
+        self.assertEqual(check(state)["status"], "expired")
+        self.assertEqual(h.receipt_calls, [key])
+        self.assertEqual(h.publish_calls, [key, key])
+        self.assertFalse(h.report()["sources"])
+
+    def test_retry_after_preserves_both_payments_and_the_read_budget_across_restart(self):
+        h = self.h
+        limits, deadlines, reads = {}, {}, {}
+
+        class Throttled(LostAck):
+            def reply(self, data):
+                if self.path.startswith("/sim/receipts/"):
+                    key, now = data["job_id"], time.time()
+                    reads.setdefault(key, []).append(now)
+                    if key in limits:
+                        # Refuse all early reads, even if the caller has restarted.
+                        code = limits[key]
+                        end = deadlines.setdefault(key, now + 20 if code == 429 else int(now) + 21)
+                        if now < end:
+                            self.send_response(code)
+                            delay = "20" if code == 429 else formatdate(end, usegmt=True)
+                            self.send_header("Retry-After", delay)
+                            self.end_headers()
+                            return
+                super().reply(data)
+
+        for code in (429, 503):
+            limits[self.start_lost(handler=Throttled)] = code
+        outage = self.start_lost([503] * 3, handler=Throttled)
+        conflict = self.start_lost([dict(payload_sha256="0" * 64)], handler=Throttled)
+        keys = [*limits, outage, conflict]
+        purchases = []
+        for key in keys:
+            self.wait_status(key, "unknown")
+            source = "sim-" + key
+            for assisted in (False, True):
+                route, intent = "/checkout/" + source, h.begin(source, assisted)
+                purchases.append((route, intent, h.visit(route, intent)))
+        original = h.posts
+        before = h.report()
+        self.assertEqual((len(original), len(before["orders"]), len(before["leads"])), (4, 8, 4))
+        self.assertFalse(before["sources"])
+        self.assertTrue(all(o["status"] == "unverified" for o in before["orders"]))
+
+        def checks(state):
+            return {j["id"]: j["receipt_check"] for j in state["jobs"] if j.get("receipt_check")}
+
+        def deferred(state):
+            progress = checks(state)
+            return (progress.get(conflict, {}).get("phase") == "conflict"
+                    and all(k in deadlines and k in progress and progress[k]["retry_at"] >= deadlines[k]
+                            for k in limits))
+
+        waiting = checks(h.wait_for(deferred))
+        h.stop()
+        h.start()
+        resumed = checks(h.api("/state"))
+        for key in limits:
+            self.assertEqual(resumed[key]["attempts"], 1)
+            self.assertEqual(resumed[key]["retry_at"], waiting[key]["retry_at"])
+
+        # The persistent outage exhausts its budget while both limited jobs
+        # are still waiting. Neither an outage nor a conflict is a receipt.
+        state = h.wait_for(lambda s: checks(s).get(outage, {}).get("phase") == "unavailable")
+        for key, phase, attempts in ((outage, "unavailable", 3), (conflict, "conflict", 1)):
+            check = checks(state)[key]
+            self.assertEqual((check["phase"], check["status"], check["attempts"]),
+                             (phase, "stopped", attempts))
+        for key in limits:
+            job = self.wait_status(key, "published")
+            posted = next(t for t, p in original if p["job_id"] == key)
+            self.assertEqual(job["sim_published_at"], int(posted))
+            self.assertGreaterEqual(reads[key][1], deadlines[key])
+
+        after = h.report()
+        self.assertEqual({s["source"] for s in after["sources"]}, {"sim-" + k for k in limits})
+        for row in after["sources"]:
+            self.assertEqual((row["orders"], row["direct"], row["qualified_leads"],
+                              row["estimated_cents"], row["received_cents"]), (2, 1, 1, 21600, 0))
+        fields = ("order", "payment", "paid_at", "proof", "source", "lead")
+        self.assertCountEqual([tuple(o[f] for f in fields) for o in before["orders"]],
+                              [tuple(o[f] for f in fields) for o in after["orders"]])
+        self.assertEqual(len(after["leads"]), 4)
+        for order in after["orders"]:
+            if order["source"] in ("sim-" + outage, "sim-" + conflict):
+                self.assertEqual((order["status"], order["estimated_cents"], order["received_cents"]),
+                                 ("unverified", 0, 0))
+        h.stop()
+        h.start()
+        for route, intent, response in purchases:
+            self.assertEqual(h.visit(route, intent), response)
+        self.assertEqual(h.report(), after)
+        self.assertEqual(h.posts, original)
+        self.assertCountEqual(h.publish_calls, keys * 2)
+        self.assertCountEqual(h.receipt_calls, list(limits) * 2 + [outage] * 3 + [conflict])
 
     def test_replay_conflict_and_restart(self):
         h = self.h

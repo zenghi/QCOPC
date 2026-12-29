@@ -151,6 +151,10 @@ impl Engine {
                 map.remove("lease");
                 map.remove("expires");
                 map.remove("sim_check");
+                map.remove("sim_result");
+                if self.referral_simulation && matches!(job.sim_result, Some(SimReceiptResult::Recovered)) {
+                    map.insert("sim_recovered".into(), Value::Bool(true));
+                }
                 if let Some(progress) = self.receipt_progress(l, job, t) {
                     map.insert("receipt_check".into(), progress);
                 }

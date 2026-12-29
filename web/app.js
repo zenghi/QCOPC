@@ -680,19 +680,27 @@ async function submitGoal(form){
   }
   act('goals',config,'目标已创建，任务已入队',true);
 }
-function simReceiptRows(j){
+function simReceiptRows(j,goal){
   if(!snapshot.referral_simulation)return [];
   const when=t=>localDateTime(t).replace('T',' ');
   if(j.status==='published'&&j.sim_published_at){
-    return [['回执核对','已只读核实'],['原始发布时间',when(j.sim_published_at)]];
+    return [['回执核对',j.sim_recovered?'已只读核实':'已核实原回执'],['原始发布时间',when(j.sim_published_at)]];
   }
   if(j.status!=='unknown')return [];
   const check=j.receipt_check;
   if(!check)return [['回执核对','仅采信模拟发布桥，无法手工登记']];
-  const labels={pending:'自动核对中',paused:'已暂停',expired:'授权已截止',target_changed:'发布目标已变更',stopped:'已停止查询'};
-  const rows=[['只读核对',labels[check.status]||'待核实'],['查询次数',check.attempts+' / '+check.limit]];
-  if(check.status==='pending'&&check.retry_at&&check.attempts<check.limit){
-    rows.push(['下次查询',when(check.retry_at)]);
+  const {phase='lookup',status,attempts,limit,retry_at:retry}=check;
+  const throttled=phase==='throttled';
+  const labels={pending:throttled?'按服务要求等待':'自动核对中',
+    paused:'已暂停',expired:'授权已截止',target_changed:'发布目标已变更',stopped:'已停止查询'};
+  const rows=[['只读核对',labels[status]||'待核实'],['查询次数',attempts+' / '+limit]];
+  if(status==='stopped'&&phase==='conflict'){
+    rows.push(['原因','回执证据冲突或请求被拒绝'],['下一步','人工核对原稿与授权，禁止重发']);
+  }else if(status==='stopped'&&phase==='unavailable'){
+    rows.push(['原因','服务仍不可用，查询次数已用完'],['下一步','人工核对原发布记录，禁止重发']);
+  }else if(status==='pending'&&attempts<limit&&retry>0){
+    if(goal.publish_until&&retry>=goal.publish_until)rows.push(['下一步','复查时间超出授权期，保留待核']);
+    else rows.push([throttled?'最早可查时间':'下次查询',when(retry)]);
   }
   return rows;
 }
@@ -701,7 +709,7 @@ function jobFacts(j,goal){
   if(j.kind==='content')rows.push(['交付方式',deliveryMode(goal,j.platform)]);
   if(j.draft&&j.due_at)rows.push([goal.auto_publish?'排期':'建议排期',clock(j.due_at)]);
   if(liveChannels(goal).includes(j.platform))rows.push(...cutoffRows(goal));
-  rows.push(...simReceiptRows(j));
+  rows.push(...simReceiptRows(j,goal));
   if(j.receipt)rows.push(['回执',j.receipt]);
   return `<div class="split"><b>${esc(goal.title)}</b>${statusTag(j)}</div>
     <p class="hint">${esc(j.detail)}</p>${dataRows(rows)}`;

@@ -64,17 +64,61 @@ def run(h, page):
         check_width(page, sheet, width)
 
     # Replay other server states without contacting a real publisher.
-    simulated, = (j for j in paused["jobs"] if j["id"] == key)
-    page.route("**/api/state", lambda route: route.fulfill(json=paused))
-    for status, label in [("target_changed", "发布目标已变更"), ("expired", "授权已截止"),
-                          ("stopped", "已停止查询")]:
-        simulated["receipt_check"]["status"] = status
+    response = h.api("/state")
+    simulated, = (j for j in response["jobs"] if j["id"] == key)
+    simulated.pop("sim_recovered")
+    simulated["detail"] = "发布桥已返回成功回执"
+    page.route("**/api/state", lambda route: route.fulfill(json=response))
+
+    def refresh(label):
+        # Exercise the normal visibility refresh instead of waiting a full
+        # polling interval for every recorded state.
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         expect(facts).to_contain_text(label)
         expect(sheet.locator("#resolve")).to_have_count(0)
-        expect(facts).not_to_contain_text("下次查询")
+
+    refresh("已核实原回执")
+    expect(facts).not_to_contain_text("已只读核实")
+    expect(facts).to_contain_text("原始发布时间" + stamp)
+    response = paused
+    simulated, = (j for j in response["jobs"] if j["id"] == key)
+    check = simulated["receipt_check"]
+    retry = int(posted.timestamp()) + 120
+    for phase, label, attempts in [("throttled", "按服务要求等待", 2),
+                                   ("conflict", "回执证据冲突", 1),
+                                   ("unavailable", "服务仍不可用", 3)]:
+        waiting = phase == "throttled"
+        check.update(phase=phase, status="pending" if waiting else "stopped",
+                     attempts=attempts, limit=3, retry_at=retry)
+        refresh(label)
+        expect(facts).to_contain_text(f"查询次数{attempts} / 3")
+        if waiting:
+            expect(facts).to_contain_text("最早可查时间" + datetime.fromtimestamp(
+                retry, timezone.utc).strftime("%Y-%m-%d %H:%M"))
+        else:
+            expect(facts).to_contain_text("已停止查询")
+            expect(facts).to_contain_text("人工核对")
+            expect(facts).to_contain_text("禁止重发")
+            expect(facts).not_to_contain_text("最早可查时间")
+            expect(facts).not_to_contain_text("下次")
+        for width in (320, 390, 1280):
+            check_width(page, sheet, width)
+
+    check.update(phase="throttled", attempts=2, status="paused")
+    refresh("已暂停")
+    expect(facts).not_to_contain_text("最早可查时间")
+    goal, = (g for g in response["goals"] if g["id"] == job["goal_id"])
+    check.update(status="pending", retry_at=goal["publish_until"])
+    refresh("超出授权期")
+    expect(facts).not_to_contain_text("最早可查时间")
+    check.pop("phase")  # Older hosts report just the initial query budget.
+    for status, label in [("target_changed", "发布目标已变更"), ("expired", "授权已截止"),
+                          ("stopped", "已停止查询")]:
+        check["status"] = status
+        refresh(label)
+        expect(facts).not_to_contain_text("下次")
     simulated.pop("receipt_check")
-    expect(facts).to_contain_text("无法手工登记")
-    expect(sheet.locator("#resolve")).to_have_count(0)
+    refresh("无法手工登记")
 
     # A different workspace must clear the old sheet. A normal owner's
     # manual receipt input must survive background updates to that job.

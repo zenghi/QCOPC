@@ -348,6 +348,16 @@ pub(crate) struct SimReceiptCheck {
     pub expires: i64,
     pub retry_at: i64,
     pub attempts: u8,
+    #[serde(default)]
+    pub throttled: bool,
+}
+
+/// A terminal check has no request digest and can never be claimed again.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum SimReceiptResult {
+    Recovered,
+    Conflict(u8),
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +379,8 @@ pub struct Job {
     pub(crate) sim_check: Option<SimReceiptCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sim_published_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sim_result: Option<SimReceiptResult>,
     // Lease keys never enter the owner-facing JSON.
     pub lease: String,
     pub expires: i64,
@@ -391,6 +403,7 @@ impl Job {
             updated_at: goal.created_at,
             sim_check: None,
             sim_published_at: None,
+            sim_result: None,
             lease: String::new(),
             expires: 0,
         }
