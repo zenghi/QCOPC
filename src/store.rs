@@ -28,9 +28,15 @@ const FULL: &str =
 enum Snapshot<T> {
     #[serde(rename = "qcopc.v2")]
     V2(T),
+    // V2 readers ignore new flattened plan fields, including deadlines.
+    #[serde(rename = "qcopc.v3")]
+    V3(T),
 }
 
 fn encode(ledger: &Ledger) -> serde_json::Result<String> {
+    if ledger.goals.iter().any(|g| g.plan.publish_until.is_some()) {
+        return serde_json::to_string(&Snapshot::V3(ledger));
+    }
     if ledger
         .goals
         .iter()
@@ -44,7 +50,7 @@ fn encode(ledger: &Ledger) -> serde_json::Result<String> {
 
 fn decode(text: &str) -> serde_json::Result<Ledger> {
     match serde_json::from_str::<Snapshot<Ledger>>(text) {
-        Ok(Snapshot::V2(ledger)) => Ok(ledger),
+        Ok(Snapshot::V2(ledger) | Snapshot::V3(ledger)) => Ok(ledger),
         Err(_) => serde_json::from_str(text),
     }
 }
@@ -187,6 +193,31 @@ mod tests {
         assert!(!state.goals[0].plan.publishes_to("X"));
         assert!(state.goals[1].plan.publishes_to("X"));
         assert!(decode(&scoped.replace("qcopc.v2", "qcopc.future")).is_err());
+    }
+
+    #[test]
+    fn deadline_snapshots_cannot_be_read_as_open_ended_campaigns() {
+        #[derive(serde::Deserialize)]
+        enum OlderSnapshot {
+            #[serde(rename = "qcopc.v2")]
+            V2(serde::de::IgnoredAny),
+        }
+        let mut ledger = Ledger::default();
+        let end = crate::domain::now() + 60;
+        let mut timed = plan("flash");
+        timed.auto_publish = true;
+        timed.publish_target = "demo".into();
+        timed.publish_until = Some(end);
+        ledger.create(timed, "", &["微博".into()], "demo").unwrap();
+        for expired in [false, true] {
+            ledger.goals[0].publish_expired = expired;
+            let text = encode(&ledger).unwrap();
+            assert!(serde_json::from_str::<OlderSnapshot>(&text).is_err());
+            assert!(serde_json::from_str::<Ledger>(&text).is_err());
+            let restored = decode(&text).unwrap();
+            assert_eq!(restored.goals[0].plan.publish_until, Some(end));
+            assert_eq!(restored.goals[0].publish_expired, expired);
+        }
     }
 
     #[test]

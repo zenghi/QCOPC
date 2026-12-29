@@ -199,6 +199,75 @@ class BridgeTest(unittest.TestCase):
                          {"抖音": 0, "微博": due, "小红书": 0, "X": due + 420})
         self.assertFalse(self.calls_to(PUBLISH))
 
+    def test_publish_until_must_follow_the_last_live_slot(self):
+        self.api("/pause", {"paused": True})
+        plan = smoke.plan(platforms=["抖音", "微博", "小红书", "X"], auto_publish=True,
+                          publish_target=self.target, publish_platforms=CHANNELS, interval_min=2)
+        start = int(time.time()) + 3600
+        last = start + 120
+        for cutoff in (None, 0, -1, int(time.time()) - 1, 4102444801):
+            with self.subTest(cutoff=cutoff):
+                self.api("/goals", dict(plan, publish_until=cutoff), reject=True)
+        self.api("/goals", smoke.plan(platforms=["微博"], publish_until=start), reject=True)
+        for cutoff in (start + 1, last):
+            self.api("/goals", dict(plan, start_at=start, publish_until=cutoff), reject=True)
+        self.assertFalse(self.api("/state")["goals"])
+        state = self.api("/goals", dict(plan, start_at=start, publish_until=last + 1))
+        self.assertEqual(content(state)["X"]["due_at"], last)
+        self.assertEqual(state["goals"][0]["publish_until"], last + 1)
+        self.assertFalse(self.calls_to(PUBLISH))
+
+    def test_paused_campaign_expires_offline_and_stays_local_after_stock_and_edit(self):
+        # A shortage holds the post even though its draft has passed review.
+        cutoff = int(time.time()) + 5
+        request = smoke.plan(platforms=["微博"], auto_publish=True, publish_target=self.target,
+                             publish_until=cutoff, stock=250, reserved=200, qty=500)
+        goal = self.api("/goals", request)["goals"][0]
+        state = self.wait_for(lambda s: content(s)["微博"]["status"] == "scheduled")
+        original = content(state)["微博"]
+        self.api("/pause", {"paused": True})
+        self.stop()
+        time.sleep(max(0, cutoff - time.time()))
+        self.start()
+        # Startup must retire overdue schedules even while dispatch is paused.
+        state = self.api("/state")
+        self.assertTrue(state["paused"])
+        self.assertTrue(state["goals"][0]["publish_expired"])
+        self.assertEqual(content(state)["微博"]["status"], "ready")
+        self.assertEqual(content(state)["微博"]["draft"], original["draft"])
+        self.api("/pause", {"paused": False})
+        self.api(f"/goals/{goal['id']}/stock", {"stock": 850, "reserved": 200})
+        revision = {**original["draft"], "body": GOOD_TEXT}
+        self.api(f"/jobs/{original['id']}/draft", revision)
+        state = self.wait_for(lambda s: all(j["status"] in ("ready", "done") for j in s["jobs"]))
+        self.assertEqual(content(state)["微博"]["draft"], revision)
+        replay = self.api("/goals", request)
+        self.assertEqual([g["id"] for g in replay["goals"]], [goal["id"]])
+        self.api("/goals", dict(request, publish_until=cutoff + 3600), reject=True)
+        self.api("/goals", {k: v for k, v in request.items() if k != "publish_until"}, reject=True)
+        self.assertFalse(self.calls_to(PUBLISH))
+
+    def test_inflight_publication_keeps_its_late_receipt(self):
+        self.release.clear()
+        cutoff = int(time.time()) + 5
+        plan = smoke.plan(platforms=["微博"], auto_publish=True, publish_target=self.target,
+                          publish_until=cutoff, publish_platforms=["微博"])
+        self.api("/goals", plan)
+        self.assertTrue(self.received.wait(timeout=8))
+        state = self.wait_for(lambda s: s["goals"][0].get("publish_expired"))
+        self.assertEqual(content(state)["微博"]["status"], "publishing")
+        self.release.set()
+        state = self.wait_for(lambda s: content(s)["微博"]["status"] == "published")
+        delivered = content(state)["微博"]
+        self.assertEqual(delivered["receipt"], RECEIPT)
+        self.stop()
+        self.start()
+        self.assertEqual(content(self.api("/goals", plan))["微博"], delivered)
+        post, = self.calls_to(PUBLISH)
+        self.assertEqual(post[1], delivered["id"])
+        self.assertLess(post[2], cutoff)
+        self.assertNotIn("publish_until", post[0])
+
     def test_mixed_goal_keeps_unselected_channels_local_after_restart(self):
         # X is on the server allowlist but not authorized for this specific goal.
         request = smoke.plan(platforms=["X", "微博", "小红书"], auto_publish=True,

@@ -261,7 +261,11 @@ document.addEventListener('click',event=>{
   if(action==='previewAsset')viewAsset(id).catch(e=>warn(e.message));
   if(action==='retryAsset'){
     const task=snapshot.fleet.tasks.find(t=>t.id===id);
-    if(snapshot.goals.find(g=>g.id===task?.goal)?.auto_publish&&!confirm('重新制作可能产生费用，完成后将按原授权自动发布。是否继续？'))return;
+    const goal=snapshot.goals.find(g=>g.id===task?.goal);
+    if(goal?.auto_publish){
+      const effect=goal.publish_expired?'实发已截止，仅制作素材。':'完成后按原授权在有效期内自动发布。';
+      if(!confirm('重新制作可能产生费用。'+effect+'是否继续？'))return;
+    }
     act('fleet/retry/'+idPath(id),{},'制作任务已重新排队');
   }
   if(action==='enableTool'){

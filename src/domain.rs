@@ -55,11 +55,19 @@ pub struct Plan {
     pub interval_min: i64,
     #[serde(default)]
     pub auto_publish: bool,
+    // Omission preserves open-ended legacy campaigns. Reject explicit null
+    // rather than silently granting an open-ended window.
+    #[serde(
+        default,
+        deserialize_with = "explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub publish_until: Option<i64>,
     // Older clients grant all selected channels. Only a missing field can
     // select that legacy behavior: null must never widen a narrower grant.
     #[serde(
         default,
-        deserialize_with = "explicit_channels",
+        deserialize_with = "explicit",
         skip_serializing_if = "Option::is_none"
     )]
     pub publish_platforms: Option<Vec<String>>,
@@ -77,10 +85,10 @@ pub struct Plan {
     pub request_id: String,
 }
 
-fn explicit_channels<'de, D: serde::Deserializer<'de>>(
+fn explicit<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     input: D,
-) -> Result<Option<Vec<String>>, D::Error> {
-    Vec::deserialize(input).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
 }
 
 impl Plan {
@@ -94,6 +102,10 @@ impl Plan {
 
     pub(crate) fn publishes_to(&self, platform: &str) -> bool {
         self.publish_channels().iter().any(|p| p == platform)
+    }
+
+    fn slot_time(&self, created_at: i64, slot: i64) -> i64 {
+        self.start_at.max(created_at) + slot * 60 * self.interval_min
     }
 
     fn validate_channels(&self, allowed: &[String]) -> Validation<()> {
@@ -269,6 +281,10 @@ pub struct Goal {
     pub created_at: i64,
     #[serde(flatten)]
     pub plan: Plan,
+    // Once the host observes expiry, even a clock correction cannot restore
+    // consent. Keep mutable state out of Plan for create-command replays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_expired: bool,
     pub paused: bool,
     pub order: Option<Order>,
     // Preserve the original inputs for create-command idempotency after a stock refresh.
@@ -276,6 +292,11 @@ pub struct Goal {
     pub initial_stock: Option<(i64, i64)>,
     #[serde(default)]
     pub model_profile: String,
+}
+impl Goal {
+    pub(crate) fn expired_at(&self, t: i64) -> bool {
+        self.publish_expired || self.plan.publish_until.is_some_and(|end| t >= end)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Order {
@@ -346,7 +367,7 @@ impl Job {
             model: String::new(),
             detail: "等待调度".into(),
             draft: None,
-            due_at: goal.plan.start_at.max(goal.created_at) + slot * 60 * goal.plan.interval_min,
+            due_at: goal.plan.slot_time(goal.created_at, slot),
             receipt: String::new(),
             updated_at: goal.created_at,
             lease: String::new(),
@@ -419,6 +440,16 @@ impl Ledger {
             }
         }
         plan.validate(!model_profile.is_empty(), allowed)?;
+        let created_at = now();
+        if let Some(end) = plan.publish_until {
+            check(plan.auto_publish, "仅自动发布目标可以设置实发截止时间")?;
+            // validate_channels guaranteed a nonempty list of live slots.
+            let last = plan.publish_channels().len() as i64 - 1;
+            check(
+                end > plan.slot_time(created_at, last) && end <= 4_102_444_800,
+                "实发截止时间须晚于当前时间和最后一条实发排期，且不晚于 2100 年初",
+            )?;
+        }
         if plan.auto_publish {
             check(
                 !target.is_empty() && plan.publish_target == target,
@@ -438,7 +469,8 @@ impl Ledger {
 
         let goal = Goal {
             id: id(),
-            created_at: now(),
+            created_at,
+            publish_expired: false,
             initial_stock: Some((plan.stock, plan.reserved)),
             model_profile: if plan.use_models {
                 model_profile.into()

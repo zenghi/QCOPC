@@ -206,6 +206,7 @@ details[open]{padding-bottom:17px}
 #create .check small{display:block;color:#bec8e6;font-size:13px}
 .channelSummary{display:flex;flex-wrap:wrap;gap:4px 18px}
 .channelSummary .liveScope{color:var(--mint)}
+.channelSummary .endedScope{color:var(--warning)}
 .publishOptions .channelSummary{flex-direction:column}
 .error:not(:empty){color:#ffba9b;margin-top:10px;font-size:14px}
 #toast:not(:empty){position:fixed;z-index:10;width:max-content;max-width:90vw;left:50%;transform:translateX(-50%);bottom:32px;padding:12px 19px;color:#f3f8ff;border:1px solid #505d8e;background:#1c2645;border-radius:14px;box-shadow:0 5px 30px #02050a90;font-size:14px}

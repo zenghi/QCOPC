@@ -56,9 +56,18 @@ const finished = j => ['ready','done','published'].includes(j.status);
 // Older automatic goals granted all their channels at creation.
 const liveChannels = g => g.auto_publish ? g.publish_platforms??g.platforms : [];
 const draftChannels = g => g.platforms.filter(p=>!liveChannels(g).includes(p));
-const deliveryMode = (g,p) => liveChannels(g).includes(p)?'已授权实发':'仅草稿';
-function deliverySummary(live,drafts,prompt=''){
-  const approved=live.length?'<span class="liveScope">授权实发 · '+esc(live.join('、'))+'</span>':esc(prompt);
+const deliveryMode = (g,p) => !liveChannels(g).includes(p)?'仅草稿':g.publish_expired?'授权已截止':'已授权实发';
+// datetime-local uses the owner's time zone. Use the offset at the chosen
+// instant, including daylight saving, even when viewing from another device.
+function localDateTime(seconds){
+  const d=new Date(seconds*1000);
+  return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,d.getSeconds()?19:16);
+}
+const cutoffText = g => localDateTime(g.publish_until).replace('T',' ');
+const cutoffRows = g => g.publish_until?[[g.publish_expired?'实发已截止':'实发截止',cutoffText(g)]]:[];
+function deliverySummary(live,drafts,prompt='',expired=false){
+  const approved=live.length?'<span class="'+(expired?'endedScope':'liveScope')+'">'+
+    (expired?'授权已截止 · ':'授权实发 · ')+esc(live.join('、'))+'</span>':esc(prompt);
   const local=drafts.length?'<span>仅草稿 · '+esc(drafts.join('、'))+'</span>':'';
   return approved+local;
 }
@@ -303,7 +312,7 @@ function agent(g,jobs,events,counts){
     <div class="connector">${icon('arrow')}</div>
     <div class="node final">${icon('shield',28)}<b>规则验收</b><small>内容通过 ${inspected} / ${drafts.length}</small></div>
     <div class="connector">${icon('arrow')}</div>
-    <div class="node final">${icon('media',28)}<b>${mixed?'分渠道交付':g.auto_publish?'自动发布':'本地交付'}</b><small>${g.auto_publish?drafts.filter(j=>j.status==='published').length+' / '+liveChannels(g).length+' 已发布':inspected+' 份可导出'}</small></div>
+    <div class="node final">${icon('media',28)}<b>${g.publish_expired?'实发已截止':mixed?'分渠道交付':g.auto_publish?'自动发布':'本地交付'}</b><small>${g.auto_publish?drafts.filter(j=>j.status==='published').length+' / '+liveChannels(g).length+' 已发布':inspected+' 份可导出'}</small></div>
   </div>`;
   const filters=[['all','全部',jobs.length],['active','推进中',counts.active],['alert','待处理',counts.pending],['done','完成',counts.done]];
   const shown=jobs.filter(j=>jobFilter==='active'?!alertJob(j)&&!finished(j):jobFilter==='alert'?alertJob(j):jobFilter==='done'?finished(j):true);
@@ -319,7 +328,7 @@ function dataRows(items){
 function rules(g){
   return section(esc(g.title),'target',`<div class="twocol">
     ${dataRows([['商品',g.product],['受众',g.audience||'未填写'],['卖点',g.selling_points||'未填写'],['经营预算',money(g.budget_cents)],['最低毛利率',g.margin_pct+'%']])}
-    ${dataRows([['文案生成',g.node_copy?'节点 AI':g.use_models?'优先调用模型':'本地模板'],['宣发重点',g.campaign_brief||'未填写'],['授权实发',liveChannels(g).join('、')||'关闭'],['仅交付草稿',draftChannels(g).join('、')||'无'],['首条排期',clock(Math.max(g.start_at,g.created_at))],['渠道间隔',g.interval_min?g.interval_min+' 分钟':'同时']])}
+    ${dataRows([['文案生成',g.node_copy?'节点 AI':g.use_models?'优先调用模型':'本地模板'],['宣发重点',g.campaign_brief||'未填写'],[g.publish_expired?'原授权渠道':'授权实发',liveChannels(g).join('、')||'关闭'],['仅交付草稿',draftChannels(g).join('、')||'无'],['首条排期',clock(Math.max(g.start_at,g.created_at))],['渠道间隔',g.interval_min?g.interval_min+' 分钟':'同时'],...cutoffRows(g)])}
     </div><p class="hint">当前目标的授权和价格在创建时锁定。要变更条件，可沿用资料新建目标。经营预算仅用于记录，工作台不会购买广告。</p>
     <div class="actions">${btn('clone','沿用资料新建','btn primary','copy',g.id)}${goalPause(g)}</div>`)+
     section('自动处理范围','shield',`<div class="notes"><p>模型仅接收公开商品资料。未开启模型时使用本地文案模板。内容经规则检查后交付，无法修复的任务保留在待处理列表。</p>
@@ -341,7 +350,8 @@ function media(g,jobs){
       <div class="split sub">${g.auto_publish?deliveryMode(g,j.platform):esc(j.draft?.kind||'文案')}${j.due_at?`<span class="line">${icon('clock',15)}${clock(j.due_at)}</span>`:''}</div>
     </button>`;
   }).join('');
-  const mode=g.auto_publish?deliverySummary(liveChannels(g),draftChannels(g)):'仅生成内容包，以下为建议排期。尚未授权对外发布。';
+  let mode=g.auto_publish?deliverySummary(liveChannels(g),draftChannels(g),'',g.publish_expired):'仅生成内容包，以下为建议排期。尚未授权对外发布。';
+  if(g.publish_until)mode+='<span>实发截止 · '+cutoffText(g)+(g.publish_expired?'，未提交的内容仅留草稿。':'')+'</span>';
   return `<div class="toolbar"><div><h2>${esc(g.product)} · ${list.length} 个渠道</h2><p class="channelSummary">${mode}</p></div>${btn('export','导出文案','btn','download','',exportable.length?'':'disabled')}</div>
     ${productionPanel(g)}<div class="mediaGrid">${cards}</div>`;
 }
@@ -520,10 +530,12 @@ function publishOptions(platforms){
     return `<label class="check"><input disabled type="checkbox" name="publish_platforms" value="${esc(p)}"><span>${esc(p)}${scope?'<small>'+esc(scope)+'</small>':''}</span></label>`;
   }).join('');
   return `<label class="check"><input type="checkbox" name="auto_publish" value="${esc(snapshot.publish_target)}"><span>本次按渠道授权自动发布<small>可授权 · ${esc(snapshot.publishable.join('、'))}</small></span></label>
-    <fieldset class="publishOptions" hidden>
+    <fieldset class="publishOptions" hidden disabled>
       <legend>实发账号 · ${esc(snapshot.publish_target.split('#')[0])}</legend>
       <p>只向勾选的渠道发布，草稿不占排期。</p>
       ${options}<p class="channelSummary" role="status"></p>
+      ${field('publish_until','实发截止时间（本地时间，选填）','','type="datetime-local" autocomplete="off"')}
+      <p>到时停止提交，未发内容保留为草稿。留空则不设截止时间。</p>
     </fieldset>`;
 }
 function updatePublishOptions(form,enabling){
@@ -531,11 +543,12 @@ function updatePublishOptions(form,enabling){
   if(!panel)return;
   const data=new FormData(form);
   panel.hidden=!data.has('auto_publish');
+  panel.disabled=panel.hidden;
   const channels=data.getAll('platforms');
   const eligible=channels.filter(p=>snapshot.publishable.includes(p));
   const available=eligible.filter(p=>!data.get('creative')||mediaChannel(p));
   const live=[];
-  for(const input of panel.querySelectorAll('input')){
+  for(const input of panel.querySelectorAll('[name="publish_platforms"]')){
     input.disabled=panel.hidden||!available.includes(input.value);
     input.parentElement.hidden=input.disabled;
     // Only suggest a sole destination on explicit opt-in. Subsequent channel
@@ -593,6 +606,7 @@ function createForm(g={},repeat=false){
   }
 }
 async function submitGoal(form){
+  sheet.querySelector('.error').textContent='';
   const data=new FormData(form);
   const brief=data.get('campaign_brief').trim();
   if(!data.has('title')&&!brief)return warn('请填写本次宣发重点。');
@@ -615,13 +629,24 @@ async function submitGoal(form){
     if(config.publish_platforms.some(p=>!config.platforms.includes(p)||!snapshot.publishable.includes(p)))return warn('渠道配置已变更，请重新打开表单。');
     if(config.creative&&!config.publish_platforms.every(mediaChannel))return warn('带素材实发仅支持 Telegram 和 Mastodon。');
     const now=Math.floor(Date.now()/1000);
+    const first=Math.max(now,config.start_at);
+    const cutoff=data.get('publish_until');
+    if(cutoff){
+      const until=new Date(cutoff).getTime()/1000;
+      if(!Number.isSafeInteger(until)||until<=0||until>4102444800||localDateTime(until)!==cutoff)
+        return warn('请检查实发截止时间是否为有效的本地时间。');
+      if(until<=first+(config.publish_platforms.length-1)*config.interval_min*60)
+        return warn('实发截止时间须晚于现在和最后一个实发渠道的排期。');
+      config.publish_until=until;
+    }
     const destinations=config.publish_platforms.map((p,i)=>{
-      const time=Math.max(now,config.start_at)+i*config.interval_min*60;
+      const time=first+i*config.interval_min*60;
       return [p,snapshot.publish_scopes[p],time===now?'现在':clock(time)].filter(Boolean).join(' · ');
     });
     const drafts=draftChannels(config);
     if(!confirm([`确认授权账号 ${config.publish_target.split('#')[0]} 发布「${config.product}」？`,
       '实发排期（预计）',...destinations,drafts.length?'仅草稿 · '+drafts.join('、'):'',
+      cutoff?'实发截止 · '+cutoffText(config)+'（本地时间）。到时停止提交，已提交的请求仍可能完成。':'未设实发截止时间。',
       config.creative?'素材制作结束后不再单独审图。':'','通过质检后将自动发出，已提交的操作无法撤回。'
     ].filter(Boolean).join('\n')))return;
   }
@@ -658,7 +683,7 @@ function jobSheet(id){
       ${editable?'<button type="submit" class="btn primary">保存并复验</button>':''}</div></form>`:'';
   openSheet(taskName(j),`<div class="split"><b>${esc(goal?.title)}</b>${statusTag(j)}</div>
     <p class="hint">${esc(j.detail)}</p>
-    ${dataRows([['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)],...(j.kind==='content'?[['交付方式',deliveryMode(goal,j.platform)]]:[]),...(draft&&j.due_at?[[goal.auto_publish?'排期':'建议排期',clock(j.due_at)]]:[]),...(j.receipt?[['回执',j.receipt]]:[])])}
+    ${dataRows([['执行节点',j.worker||'尚未分配'],['模型或方法',j.model||'—'],['执行次数',j.attempts],['更新时间',clock(j.updated_at)],...(j.kind==='content'?[['交付方式',deliveryMode(goal,j.platform)]]:[]),...(draft&&j.due_at?[[goal.auto_publish?'排期':'建议排期',clock(j.due_at)]]:[]),...(liveChannels(goal).includes(j.platform)?cutoffRows(goal):[]),...(j.receipt?[['回执',j.receipt]]:[])])}
     ${receipt}${box}${!goal.order&&j.kind!=='content'?btn('stock','更新库存','btn block primary','box',goal.id):!draft&&alertJob(j)?btn('clone','沿用资料新建目标','btn block','copy',goal.id):''}`);
 }
 function editStock(id){
@@ -666,7 +691,7 @@ function editStock(id){
   if(!g||g.order)return warn('此目标已不可修改库存。');
   openSheet('更新库存',`<form id="stock" data-id="${esc(id)}"><b>${esc(g.product)}</b>
     <div class="formgrid">${amount('stock','现有库存（件）',g.stock,1000000,'1')}${amount('reserved','已预留（件）',g.reserved,1000000,'1')}</div>
-    <p class="hint">仅更新此目标的库存记录，系统会自动复核库存与报价。${g.auto_publish?'核对通过后，'+esc(liveChannels(g).join('、'))+' 的待发布内容将按排期自动发出。':''}</p>
+    <p class="hint">仅更新此目标的库存记录，系统会自动复核库存与报价。${g.publish_expired?'实发已截止，补货不会恢复发布。':g.auto_publish?'核对通过后，'+esc(liveChannels(g).join('、'))+' 的待发布内容将在授权期内按排期发出。':''}</p>
     <button type="submit" class="btn primary block">更新并复核</button></form>`);
 }
 function showOrder(action){
@@ -736,7 +761,7 @@ document.addEventListener('submit',event=>{
       const job=snapshot.jobs.find(j=>j.id===f.dataset.id);
       if(!job||!['blocked','ready'].includes(job.status)){warn('任务状态已变化，请重新查看。');return}
       const g=snapshot.goals.find(g=>g.id===job.goal_id);
-      if(liveChannels(g).includes(job.platform)&&!confirm('复验通过后会按排期自动发布到'+job.platform+'。是否继续？'))return;
+      if(!g.publish_expired&&liveChannels(g).includes(job.platform)&&!confirm('复验通过后会在授权期内按排期自动发布到'+job.platform+'。是否继续？'))return;
       act('jobs/'+idPath(job.id)+'/draft',Object.fromEntries(form.entries()),'已提交复验');break;
     }
     case 'resolve':

@@ -505,6 +505,16 @@ impl Connectors {
 
     /// The caller must persist the job ID before this call. Do not retry on Err.
     pub async fn publish(&self, key: &str, input: Value) -> Result<String, String> {
+        self.prepare_publish(key, input)?.send().await
+    }
+
+    // Serialize even large media payloads before the scheduler's final
+    // authorization check. This stage performs no network I/O.
+    pub(crate) fn prepare_publish(
+        &self,
+        key: &str,
+        input: Value,
+    ) -> Result<PreparedPost<'_>, String> {
         let channel = input["platform"].as_str().unwrap_or_default();
         let endpoint = (if channel == "X" {
             self.x_bridge.as_ref().or(self.publisher.as_ref())
@@ -519,19 +529,31 @@ impl Connectors {
         if let Some(scope) = self.scopes.get(channel) {
             request = request.header("X-QCOPC-Scope", scope)
         }
-        let response = request
+        let request = request
             .timeout(PUBLISH_TIMEOUT)
             .header("Idempotency-Key", key)
-            .json(&input)
-            .send()
-            .await
-            .map_err(|_| UNKNOWN)?;
+            .json(&input);
+        Ok(PreparedPost {
+            request,
+            bridges: self,
+        })
+    }
+}
+
+pub(crate) struct PreparedPost<'a> {
+    request: reqwest::RequestBuilder,
+    bridges: &'a Connectors,
+}
+
+impl PreparedPost<'_> {
+    pub(crate) async fn send(self) -> Result<String, String> {
+        let response = self.request.send().await.map_err(|_| UNKNOWN)?;
         if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
             return Err(UNKNOWN.into());
         }
         let reply: PublishReceipt = read_json(response).await.ok_or(UNKNOWN)?;
         match (reply.published, reply.receipt_id) {
-            (true, Some(id)) if valid_id(&id) && !self.contains_secret(&id) => Ok(id),
+            (true, Some(id)) if valid_id(&id) && !self.bridges.contains_secret(&id) => Ok(id),
             (false, None) => Err(DECLINED.into()),
             _ => Err(UNKNOWN.into()),
         }

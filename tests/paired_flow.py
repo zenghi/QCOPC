@@ -3,6 +3,7 @@
 Build qcopc and run python3 tests/paired_flow.py with Playwright and Chromium.
 This deliberately waits for a real worker lease to expire and another to renew.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ class PairedFlow(unittest.TestCase):
             browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
             try:
                 page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True,
-                                        has_touch=True, locale="zh-CN")
+                                        has_touch=True, locale="zh-CN", timezone_id="Asia/Shanghai")
                 page.set_default_timeout(10_000)
                 page.on("dialog", confirm)
                 page.on("pageerror", lambda e: errors.append(str(e)))
@@ -68,15 +69,29 @@ class PairedFlow(unittest.TestCase):
                 for option in form.locator('[name="platforms"]').all():
                     option.set_checked(option.get_attribute("value") in ("小红书", "Telegram"))
                 auto = form.locator('[name="auto_publish"]')
+                cutoff = form.locator('[name="publish_until"]')
                 telegram = form.locator('[name="publish_platforms"][value="Telegram"]')
                 x = form.locator('[name="publish_platforms"][value="X"]')
                 expect(auto).not_to_be_checked()
+                expect(cutoff).to_be_disabled()
                 auto.check()
+                expect(cutoff).to_be_visible()
+                expect(cutoff).to_have_value("")
                 expect(telegram).to_be_checked()
                 # New channels and changes to media eligibility cannot add a grant.
                 form.locator('[name="platforms"][value="X"]').check()
                 expect(x).not_to_be_checked()
                 x.check()
+                # Half an hour fits one live slot but not two at a one-hour
+                # interval. Draft-only channels must not shift the last slot.
+                until = int(time.time() // 60 + 30) * 60
+                local = datetime.fromtimestamp(until, timezone(timedelta(hours=8)))
+                cutoff.fill(local.strftime("%Y-%m-%dT%H:%M"))
+                form.locator('[name="interval"]').fill("60")
+                submit = form.locator('[type="submit"]')
+                submit.click()
+                expect(page.locator("#sheet .error")).to_contain_text("最后一个实发渠道")
+                self.assertFalse(dialogs)
                 form.locator('[name="creative"]').select_option("poster")
                 expect(x).to_be_hidden()
                 expect(telegram).to_be_checked()
@@ -84,9 +99,9 @@ class PairedFlow(unittest.TestCase):
                 expect(x).not_to_be_checked()
                 expect(form.locator(".publishOptions")).to_contain_text("仅草稿 · 小红书、X")
                 self.assertTrue(page.locator("#sheet").evaluate("el => el.scrollWidth <= el.clientWidth"))
-                submit = form.locator('[type="submit"]')
                 submit.click()
                 self.assertIn("opctest", dialogs[0])
+                self.assertIn("实发截止 · " + local.strftime("%Y-%m-%d %H:%M"), dialogs[0])
                 self.assertIn("Telegram · tg:123:-456:0", dialogs[0])
                 self.assertIn("仅草稿 · 小红书、X", dialogs[0])
                 self.assertNotIn("x:98765", dialogs[0])
@@ -97,10 +112,12 @@ class PairedFlow(unittest.TestCase):
                 request = response.value.request.post_data_json
                 self.assertEqual(request["platforms"], ["小红书", "X", "Telegram"])
                 self.assertEqual(request["publish_platforms"], ["Telegram"])
+                self.assertEqual(request["publish_until"], until)
                 host.wait(lambda s: len([j for j in s["jobs"] if j["status"] == "ready"]) == 2
                           and any(j["status"] == "published" for j in s["jobs"]))
                 page.locator('a[href="#media"]:visible').first.click()
                 expect(page.locator(".toolbar")).to_contain_text("仅草稿 · 小红书、X")
+                expect(page.locator(".toolbar")).to_contain_text(local.strftime("%Y-%m-%d %H:%M"))
                 card = page.locator(".mediaCard").filter(has_text="小红书")
                 expect(card).to_contain_text("已验收")
                 expect(card).to_contain_text("仅草稿")
@@ -114,6 +131,8 @@ class PairedFlow(unittest.TestCase):
                 form.locator('[data-action="reuseCampaign"]').click()
                 expect(auto).not_to_be_checked()
                 expect(telegram).not_to_be_checked()
+                expect(cutoff).to_have_value("")
+                expect(cutoff).to_be_disabled()
                 self.assertEqual([post["platform"] for post in host.posts], ["Telegram"])
                 self.assertFalse(errors)
             finally:
@@ -196,6 +215,7 @@ class PairedFlow(unittest.TestCase):
         goal, = response.value.json()["goals"]
         self.assertTrue(goal["node_copy"] and goal["auto_publish"])
         self.assertEqual(goal["platforms"], ["Telegram"])
+        self.assertNotIn("publish_until", response.value.request.post_data_json)
         return response.value.request.post_data_json
 
     def test_phone_dispatch_and_takeover(self):

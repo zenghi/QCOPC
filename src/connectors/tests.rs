@@ -218,6 +218,9 @@ async fn sends_job_once_and_requires_explicit_receipt() {
     let mut mock = Mock::start().await;
     let c = config(None, Some(&mock.at("ack"))).unwrap();
     let data = json!({"job_id":"job-17","platform":"小红书","product":"样品","draft":draft()});
+    // The host may withdraw permission after serialization, before send.
+    drop(c.prepare_publish("job-17", data.clone()).unwrap());
+    assert!(mock.calls.is_empty());
     assert_eq!(c.publish("job-17", data.clone()).await.unwrap(), "post-001");
     let call = mock.next();
     assert_eq!(call.path, "/ack");

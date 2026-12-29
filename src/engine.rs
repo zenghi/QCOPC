@@ -9,7 +9,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -43,6 +43,50 @@ const LOCAL: &str = "本机";
 const SLOTS: usize = 4;
 const WORKER_LEASE: i64 = 30;
 const ONLINE: i64 = 10;
+const EXPIRED: &str = "实发授权已截止，保留草稿";
+
+impl Ledger {
+    // Independent of pause switches, available slots, stock and media.
+    // A publishing job may already have left the host. Only its sender
+    // can prove otherwise, so leave it for the original receipt or recovery.
+    fn expire_publications(&mut self, t: i64) {
+        let mut ended = BTreeSet::new();
+        for goal in &mut self.goals {
+            if !goal.publish_expired && goal.expired_at(t) {
+                goal.publish_expired = true;
+                ended.insert(goal.id.clone());
+            }
+        }
+        if ended.is_empty() {
+            return;
+        }
+        for job in &mut self.jobs {
+            if job.status == Status::Scheduled && ended.contains(&job.goal_id) {
+                job.transition(Status::Ready, EXPIRED);
+            }
+        }
+        for id in ended {
+            self.log(&id, "实发授权已截止，不再提交新的发布请求", "info");
+        }
+    }
+
+    // The lease holder knows no request went out. Its local work can be
+    // resumed, but only a still-authorized post may return to the schedule.
+    fn defer_unsent(&mut self, job: &Job, t: i64, reason: &str) -> Validation<()> {
+        self.expire_publications(t);
+        let expired = self
+            .goals
+            .iter()
+            .any(|g| g.id == job.goal_id && g.publish_expired);
+        let item = owned(self, job)?;
+        match job.status {
+            Status::Publishing if expired => item.transition(Status::Ready, EXPIRED),
+            Status::Publishing => item.transition(Status::Scheduled, reason),
+            _ => item.transition(Status::Queued, reason),
+        }
+        Ok(())
+    }
+}
 
 fn active(l: &Ledger, j: &Job) -> bool {
     !l.paused && l.goals.iter().any(|g| g.id == j.goal_id && !g.paused)
@@ -229,14 +273,20 @@ impl Engine {
     }
     /// Run before the listener starts, as well as for expired leases in service.
     pub fn recover(&self, startup: bool) -> Validation<()> {
+        let t = now();
         let expired = |j: &Job| {
-            matches!(j.status, Status::Running | Status::Publishing)
-                && (startup || j.expires <= now())
+            matches!(j.status, Status::Running | Status::Publishing) && (startup || j.expires <= t)
         };
-        if !self.store.read(|l| l.jobs.iter().any(expired)) {
+        if !self.store.read(|l| {
+            l.jobs.iter().any(expired)
+                || l.goals
+                    .iter()
+                    .any(|g| !g.publish_expired && g.expired_at(t))
+        }) {
             return Ok(());
         }
         self.store.change(|l| {
+            l.expire_publications(t);
             let mut notes = Vec::new();
             for j in l.jobs.iter_mut().filter(|j| expired(j)) {
                 if j.status == Status::Publishing {
@@ -318,21 +368,22 @@ impl Engine {
             return Ok(Dispatch::Idle);
         }
         self.store.change(|l| {
+            // A cutoff may have passed since recovery or during a long
+            // write. Persist expiry together with the next decision.
+            let t = now();
+            l.expire_publications(t);
             let Some(i) = self.pick(l, wait) else {
                 return Ok(Dispatch::Idle);
             };
             let j = &mut l.jobs[i];
-            let p = l
-                .goals
-                .iter()
-                .find(|g| g.id == j.goal_id)
-                .unwrap()
-                .plan
-                .clone();
+            let goal = l.goals.iter().find(|g| g.id == j.goal_id).unwrap();
+            let p = goal.plan.clone();
             match j.status {
-                Status::Review => review(j, &p),
+                Status::Review => review(j, goal),
                 Status::Scheduled => {
-                    if !p.publishes_to(&j.platform) || !self.allowed.contains(&j.platform) {
+                    if goal.publish_expired {
+                        j.transition(Status::Ready, EXPIRED);
+                    } else if !p.publishes_to(&j.platform) || !self.allowed.contains(&j.platform) {
                         j.transition(Status::Ready, "渠道未启用，保留草稿");
                     } else if self.target.is_empty() || p.publish_target != self.target {
                         j.transition(
@@ -350,7 +401,7 @@ impl Engine {
                             "待发布内容或商品资料未通过复验，已停止发送",
                         );
                     } else {
-                        j.transition(Status::Publishing, "已提交发布请求，等待回执");
+                        j.transition(Status::Publishing, "正在提交发布请求，等待回执");
                         j.expires = t + 60;
                         j.lease = id();
                     }
@@ -399,30 +450,38 @@ impl Engine {
             Ok(Dispatch::Handled)
         })
     }
-    async fn execute(&self, job: Job, p: Plan) -> Validation<()> {
-        let permitted = self.store.read(|l| {
-            l.jobs
+    // Check after the lease commit, and again after preparing a publication.
+    // Never hold the ledger lock across a network call.
+    fn permit_execution(&self, job: &Job) -> Validation<bool> {
+        let publishing = job.status == Status::Publishing;
+        let (permitted, checked_at) = self.store.read(|l| {
+            let owns = l
+                .jobs
                 .iter()
-                .any(|j| j.id == job.id && j.lease == job.lease && active(l, j))
+                .any(|j| j.id == job.id && j.status == job.status && j.lease == job.lease);
+            let goal = l.goals.iter().find(|g| g.id == job.goal_id);
+            let t = now();
+            let permitted = owns
+                && !l.paused
+                && job.expires > t
+                && goal.is_some_and(|g| !g.paused && (!publishing || !g.expired_at(t)));
+            (permitted, t)
         });
-        if !permitted {
-            return self.store.change(|l| {
-                if let Some(j) = l
-                    .jobs
-                    .iter_mut()
-                    .find(|j| j.id == job.id && j.lease == job.lease)
-                {
-                    j.transition(
-                        if job.status == Status::Publishing {
-                            Status::Scheduled
-                        } else {
-                            Status::Queued
-                        },
-                        "调度已暂停",
-                    );
-                }
-                Ok(())
-            });
+        if permitted {
+            return Ok(true);
+        }
+        self.store.change(|l| {
+            l.defer_unsent(
+                job,
+                checked_at.max(now()),
+                "派工已暂停或执行权过期，等待重新调度",
+            )?;
+            Ok(false)
+        })
+    }
+    async fn execute(&self, job: Job, p: Plan) -> Validation<()> {
+        if !self.permit_execution(&job)? {
+            return Ok(());
         }
         if job.status == Status::Publishing {
             let mut payload = json!({"job_id":job.id,"platform":job.platform,"product":p.product,"draft":job.draft});
@@ -431,8 +490,7 @@ impl Engine {
                     Ok(v) => payload["media"] = v,
                     Err(message) => {
                         return self.store.change(|l| {
-                            let j = owned(l, &job)?;
-                            j.transition(Status::Scheduled, "素材校验失败，等待重新制作");
+                            l.defer_unsent(&job, now(), "素材校验失败，等待重新制作")?;
                             l.fleet.block_output(&job.goal_id, &message);
                             l.log(&job.goal_id, message, "warn");
                             Ok(())
@@ -440,7 +498,15 @@ impl Engine {
                     }
                 }
             }
-            let result = self.bridges.publish(&job.id, payload).await;
+            let result = match self.bridges.prepare_publish(&job.id, payload) {
+                Ok(post) => {
+                    if !self.permit_execution(&job)? {
+                        return Ok(());
+                    }
+                    post.send().await
+                }
+                Err(err) => Err(err),
+            };
             return self.store.change(|l| {
                 let duplicate = result
                     .as_ref()
@@ -552,7 +618,8 @@ fn check_draft(platform: &str, draft: &Draft, p: &Plan) -> Vec<String> {
     reasons
 }
 
-fn review(job: &mut Job, p: &Plan) {
+fn review(job: &mut Job, goal: &Goal) {
+    let p = &goal.plan;
     let Some(d) = job.draft.as_ref() else {
         job.transition(Status::Blocked, "缺少产物");
         return;
@@ -581,6 +648,8 @@ fn review(job: &mut Job, p: &Plan) {
     job.draft = Some(draft);
     if !reasons.is_empty() {
         job.transition(Status::Blocked, reasons.join(" · "))
+    } else if goal.publish_expired && p.publishes_to(&job.platform) {
+        job.transition(Status::Ready, EXPIRED);
     } else if p.publishes_to(&job.platform) {
         job.transition(
             Status::Scheduled,
@@ -594,5 +663,59 @@ fn review(job: &mut Job, p: &Plan) {
         job.transition(Status::Ready, format!("{note}已验收，本渠道仅交付草稿"))
     } else {
         job.transition(Status::Ready, format!("{note}已验收，未发布"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_preserves_inflight_jobs_and_only_the_lease_holder_can_release_an_unsent_post() {
+        let mut ledger = Ledger::default();
+        let cutoff = now() + 3600;
+        let channels = vec![
+            "微博".into(),
+            "X".into(),
+            "Telegram".into(),
+            "小红书".into(),
+        ];
+        let plan = serde_json::from_value(json!({
+            "title":"限时推广", "product":"耳机", "price_cents":1000, "cost_cents":400,
+            "margin_pct":20, "stock":40, "platforms":channels, "request_id":"promo",
+            "auto_publish":true, "publish_target":"demo", "publish_until":cutoff,
+        }))
+        .unwrap();
+        ledger.create(plan, "", &channels, "demo").unwrap();
+        ledger.paused = true;
+        let jobs = &mut ledger.jobs[2..];
+        jobs[0].transition(Status::Scheduled, "waiting");
+        jobs[1].transition(Status::Publishing, "preparing");
+        jobs[1].lease = id();
+        let pending = jobs[1].clone();
+        jobs[2].transition(Status::Unknown, "unknown");
+        jobs[3].transition(Status::Published, "sent");
+        jobs[3].receipt = "post-03".into();
+        ledger.expire_publications(cutoff - 1);
+        assert!(!ledger.goals[0].publish_expired);
+        ledger.expire_publications(cutoff);
+        let jobs = &ledger.jobs[2..];
+        assert_eq!(jobs[0].status, Status::Ready);
+        assert_eq!(jobs[1].status, Status::Publishing);
+        assert_eq!(jobs[2].status, Status::Unknown);
+        assert_eq!(jobs[3].status, Status::Published);
+        assert_eq!(jobs[3].receipt, "post-03");
+
+        let count = ledger.events.len();
+        let mut stale = pending.clone();
+        stale.lease = id();
+        assert!(ledger.defer_unsent(&stale, cutoff, "pause").is_err());
+        // A clock rollback after the expiry was recorded cannot restore consent.
+        ledger.defer_unsent(&pending, cutoff - 1, "pause").unwrap();
+        assert_eq!(ledger.jobs[3].status, Status::Ready);
+        assert!(ledger.jobs[3].lease.is_empty());
+        assert!(ledger.goals[0].expired_at(cutoff - 1));
+        ledger.expire_publications(cutoff + 1);
+        assert_eq!(ledger.events.len(), count);
     }
 }
