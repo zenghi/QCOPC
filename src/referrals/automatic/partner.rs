@@ -10,8 +10,8 @@ pub(super) struct Action {
     pub id: Id,
     pub oid: Id,
     pub sub_id1: Id,
-    campaign_id: i64,
-    action_tracker_id: i64,
+    pub campaign_id: i64,
+    pub action_tracker_id: i64,
     currency: String,
     pub state: ActionState,
     #[serde(with = "decimal")]

@@ -63,5 +63,8 @@
 #auto-referrals article>.toolbar{gap:6px}
 #auto-referrals article>.toolbar b{flex:1 1 10em}
 #auto-referrals .ref-code{font-size:13px;word-break:break-all}
+#auto-referrals [data-withdrawal] ol{margin:0;padding-inline-start:22px}
+#auto-referrals [data-withdrawal] li+li{border-top:1px solid var(--line);padding-top:4px;margin-top:10px}
+#auto-referrals [data-withdrawal] .ref-code span{display:inline-block;max-width:100%}
 #auto-referrals [role=status]:not(:empty){margin-top:10px;color:var(--warning)}
 #auto-referrals [data-report] article:first-of-type{border-top:0}

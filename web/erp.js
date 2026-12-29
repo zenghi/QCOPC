@@ -341,18 +341,39 @@ function openReferrals(){
   load();
 }
 
+// The bank receipt belongs to the whole batch. Orders only link to the split.
+function withdrawalRow(w){
+  const credited=w.status==='credited';
+  const status=credited?stamp('已到账','mint'):w.status==='awaiting_bank'?stamp('待银行回单','blue'):stamp('待核实','amber');
+  const amounts=w.withdrawn_at?`提现金额 ${money(w.gross_cents)} · 手续费 ${money(w.fee_cents)} · `:'';
+  const allocation=a=>`<li>
+    <p class="ref-code">订单 ${esc(a.order)} · 联盟转化 ${esc(a.action)} · 报表 OID ${esc(a.statement_oid)} <span>来源 ${esc(a.source)}</span></p>
+    <p>拨款 ${money(a.gross_cents)} · 分摊手续费 ${money(a.fee_cents)} · 到账 <b>${money(a.received_cents)}</b></p>
+  </li>`;
+  return referralRow(w.batch,status,`
+    <p class="ref-code">提现参考号 ${esc(w.reference||'待核')}${w.withdrawn_at?' · '+referralDate(w.withdrawn_at):''}</p>
+    ${w.transaction?`<p class="ref-code">银行流水 ${esc(w.transaction)}${w.booked_at?' · '+referralDate(w.booked_at):''}</p>`:''}
+    ${w.bank_reference&&w.bank_reference!==w.reference?`<p class="ref-code">银行参考号 ${esc(w.bank_reference)}</p>`:''}
+    ${!credited&&w.bank_status==='booked'?`<p>待核回单金额 ${money(w.bank_credit_cents)}，尚未分摊</p>`:''}
+    <p>${amounts}银行实收 <b>${money(credited?w.credit_cents:0)}</b></p>
+    ${w.reason?`<p class="erp-warn ref-code">${esc(w.reason)}</p>`:''}
+    ${credited?`<details data-withdrawal="${esc(w.batch)}"><summary>查看分摊 · ${w.allocations.length} 笔订单</summary>
+      <ol>${w.allocations.map(allocation).join('')}</ol></details>`:'<p>暂不计入来源收益</p>'}`);
+}
+
 // Automatic evidence is read-only and never merged with imported examples.
-function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement_sync}){
+function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement_sync,withdrawals=[]}){
   const pending=statement_sync?.pending;
   const progress=pending?`<p class="ref-code" role="status">模拟账单 ${esc(pending.id)} · 第 ${fmt(pending.next_page)}/${fmt(pending.pages)} 页${pending.retry_at?'待自动重试':'读取中'}，已暂存 ${fmt(pending.staged)} 行。整批通过后更新归因。</p>`:
     statement_sync?.completed?`<p class="ref-code">最近核对的模拟账单 · ${esc(statement_sync.completed)}</p>`:'';
-  if(!as_of&&!sources.length)return progress||empty('等待本地模拟厂商推送订单和归因凭证。');
+  if(!as_of&&!sources.length&&!withdrawals.length)return progress||empty('等待本地模拟厂商推送订单和归因凭证。');
   const states={
     unverified:['待核实','amber'],placed:['已下单','quiet'],excluded:['不计佣','quiet'],
     estimated:['已支付 · 待审核','blue'],approved:['已审核','blue'],disbursed:['已拨款 · 待到账','blue'],
     received:['已到账','mint'],refunded:['已退款','quiet'],clawback_due:['待扣回','amber'],reversed:['已扣回','quiet']
   };
   const adjustments=o=>`<p>订单退款 ${money(o.refunded_cents)} · 佣金扣回 ${money(o.reversed_cents)} · 成本 ${money(o.cost_cents)} · 税费 ${money(o.tax_cents)}</p>
+    ${o.fee_cents?`<p>到账金额已扣提现手续费 ${money(o.fee_cents)}</p>`:''}
     ${o.outstanding_cents?`<p class="erp-warn">待扣回 ${money(o.outstanding_cents)}，待厂商确认</p>`:''}`;
   const titles=new Map(snapshot.jobs.filter(j=>j.status==='published'&&j.receipt)
     .map(j=>[j.receipt,[j.platform,j.draft?.title].filter(Boolean).join(' · ')]));
@@ -375,6 +396,7 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
     const evidence=evidenceRows(o);
     return referralRow(o.order,stamp(...(states[o.status]||states.unverified)),`
       <p>${path} · 来源 <span class="ref-code">${esc(o.source||'待核')}</span></p>
+      ${o.withdrawal?`<p class="ref-code">提现批次 ${esc(o.withdrawal)}</p>`:''}
       ${o.reason?`<p class="erp-warn">${esc(o.reason)}</p>`:''}
       ${o.unallocated_cents?`<p class="erp-warn">争议入账 ${money(o.unallocated_cents)}，暂不计入来源或净佣金</p>`:''}
       <p>厂商订单 ${money(o.amount_cents)} · 预计佣金 ${money(o.estimated_cents)}</p>
@@ -385,6 +407,7 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
   };
   return `${progress}<p>${as_of?'模拟时间 '+referralDate(as_of)+' · ':''}各阶段金额不可相加</p>
     ${referralReminders(reminders)}
+    ${withdrawals.length?`<h3>提现对账 · ${withdrawals.length} 个批次</h3>${withdrawals.map(withdrawalRow).join('')}`:''}
     <h3>来源收益 · ${sources.length} 个来源</h3>
     ${sources.map(sourceRow).join('')}
     <h3>厂商订单 · ${orders.length} 笔</h3>
@@ -414,9 +437,10 @@ function openAutoReferrals(){
       if(data.simulation!==true)throw Error();
       const next=JSON.stringify(data);
       if(version!==next){
-        const open=new Set([...report.querySelectorAll('details[open]')].map(d=>d.dataset.order));
+        const key=d=>d.dataset.order||'batch:'+d.dataset.withdrawal;
+        const open=new Set([...report.querySelectorAll('details[open]')].map(key));
         report.innerHTML=automaticReport(data);
-        for(const d of report.querySelectorAll('details'))d.open=open.has(d.dataset.order);
+        for(const d of report.querySelectorAll('details'))d.open=open.has(key(d));
         version=next;
       }
       status.textContent='';

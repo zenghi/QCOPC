@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod partner;
 mod settlement;
 mod statements;
+mod withdrawals;
 use settlement::{Sources, Statement};
 
 pub(super) fn routes() -> Router<Engine> {
@@ -128,6 +129,8 @@ enum Fact {
         ticket: Id,
         proof: Id,
     },
+    Withdrawal(withdrawals::Withdrawal),
+    Bank(withdrawals::Bank),
 }
 use Fact::*;
 
@@ -156,6 +159,8 @@ impl Event {
                 tax_cents,
                 ..
             } => positive(received_cents) && money(cost_cents) && money(tax_cents),
+            Withdrawal(w) => w.valid(),
+            Bank(b) => positive(&b.credit_cents),
             Refund { refund_cents, .. } => positive(refund_cents),
             Reversal { reversal_cents, .. } => positive(reversal_cents),
             Attribution { .. } | FollowUp { .. } => true,
@@ -346,8 +351,15 @@ impl Stream {
             )?;
         }
         self.as_of = self.as_of.max(delivery.as_of);
-        for event in delivery.events {
+        for mut event in delivery.events {
             event.validate(delivery.as_of)?;
+            if let Withdrawal(w) = &mut event.fact {
+                // Provider row order is not evidence of another payment.
+                w.lines.sort_unstable();
+                // An overlapping report page can replay one identical row.
+                // Changed values still conflict and totals must reconcile.
+                w.lines.dedup();
+            }
             self.events.insert(event);
         }
         require(
@@ -361,6 +373,7 @@ impl Stream {
         let mut contacts = Contacts::default();
         let mut contact_ids = std::collections::HashSet::new();
         let mut orders = BTreeMap::<&Id, Statement>::new();
+        let mut withdrawals = withdrawals::Book::default();
         let mut proofs = BTreeMap::new();
         let mut snapshots = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
@@ -388,6 +401,14 @@ impl Stream {
                 } => (order, Some(statement)),
                 Payout { order, payout, .. } => (order, Some(payout)),
                 Received { order, receipt, .. } => (order, Some(receipt)),
+                Withdrawal(w) => {
+                    withdrawals.withdrawal(event.at, w);
+                    continue;
+                }
+                Bank(b) => {
+                    withdrawals.bank(event.at, b);
+                    continue;
+                }
                 _ => {
                     contact_events.push(event);
                     continue;
@@ -399,6 +420,7 @@ impl Stream {
             }
             orders.entry(order).or_default().add(event);
         }
+        withdrawals.check_claims(&orders, &proofs, &mut conflicts)?;
         // Conflicting vendor orders cannot transfer responsibility. An
         // orphan received before its prerequisite must not consume the
         // visit proof or block a later, correctly timed follow-up.
@@ -452,6 +474,8 @@ impl Stream {
                 sources.entry(l.source.clone()).or_default().qualified_leads += 1;
             }
         }
+        let withdrawals =
+            withdrawals.reconcile(&mut orders, &conflicts, &visits, &windows, &contacts);
         let mut rows = Vec::new();
         for (id, statement) in orders {
             rows.push(statement.row(
@@ -475,7 +499,7 @@ impl Stream {
             json!({"simulation":true,"as_of":self.as_of,"orders":rows,"sources":sources,
             "leads":contacts.leads.into_values().collect::<Vec<_>>(),
             "tickets":contacts.tickets.into_values().collect::<Vec<_>>(),
-            "statement_sync":self.statements.status(),
+            "statement_sync":self.statements.status(),"withdrawals":withdrawals,
             "reminders":contacts.reminders}),
         )
     }

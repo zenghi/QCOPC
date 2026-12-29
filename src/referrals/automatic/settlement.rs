@@ -1,6 +1,7 @@
 //! Project a simulated vendor statement from immutable, distinct facts.
 //! A reversal is money returned to the vendor. A refund alone never proves it.
 use super::partner::{Action, ActionState};
+use super::withdrawals::{Line, Share};
 use super::{in_window, Contacts, Event, Fact::*, Id, Windows};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ struct Money {
     approved_cents: i64,
     disbursed_cents: i64,
     received_cents: i64,
+    fee_cents: i64,
     refunded_cents: i64,
     reversed_cents: i64,
     outstanding_cents: i64,
@@ -38,6 +40,7 @@ impl Summary {
         sum.approved_cents += m.approved_cents;
         sum.disbursed_cents += m.disbursed_cents;
         sum.received_cents += m.received_cents;
+        sum.fee_cents += m.fee_cents;
         sum.refunded_cents += m.refunded_cents;
         sum.reversed_cents += m.reversed_cents;
         sum.outstanding_cents += m.outstanding_cents;
@@ -65,6 +68,7 @@ pub(super) struct Statement<'a> {
     review: Option<Entry<'a>>,
     payout: Option<Entry<'a>>,
     received: Option<Entry<'a>>,
+    pub(super) share: Option<Share<'a>>,
     cost: i64,
     tax: i64,
     refunds: Vec<Entry<'a>>,
@@ -192,7 +196,11 @@ impl<'a> Statement<'a> {
         (self.amount - refunds) * self.rate / 10000
     }
 
-    fn settle(&self, paid: i64) -> Result<(&'static str, Money), &'static str> {
+    fn settle(
+        &self,
+        paid: i64,
+        share: Option<Share<'a>>,
+    ) -> Result<(&'static str, Money), &'static str> {
         let mut m = Money {
             refunded_cents: self.refunds.iter().map(|r| r.cents).sum(),
             ..Money::default()
@@ -217,14 +225,27 @@ impl<'a> Statement<'a> {
             m.disbursed_cents = out.cents;
             status = "disbursed";
         }
-        if let Some(bank) = self.received {
+        // A shared bank credit is a single batch document. Keep the gross
+        // commission for refund liability and deduct the transfer fee once.
+        let bank = match (self.received, share) {
+            (Some(_), Some(_)) => return Err("同一订单有两种入账凭证"),
+            (Some(single), None) => Some((single.at, single.cents)),
+            (None, Some(part)) => {
+                m.fee_cents = part.fee;
+                Some((part.at, part.line.earnings_cents))
+            }
+            (None, None) => None,
+        };
+        let mut gross = 0;
+        if let Some((at, cents)) = bank {
             let out = self.payout.ok_or("待拨款凭证")?;
-            if bank.at < out.at || bank.cents != out.cents {
+            if at < out.at || cents != out.cents {
                 return Err("入账与拨款不符");
             }
-            m.received_cents = bank.cents;
-            m.cost_cents = self.cost;
-            m.tax_cents = self.tax;
+            gross = cents;
+            m.received_cents = gross - m.fee_cents;
+            m.cost_cents = share.map_or(self.cost, |s| s.line.cost_cents);
+            m.tax_cents = share.map_or(self.tax, |s| s.line.tax_cents);
             status = "received";
         }
         // Both lists are ordered by event time, including late deliveries.
@@ -234,20 +255,18 @@ impl<'a> Statement<'a> {
             while let Some(r) = refunds.next_if(|r| r.at <= reversal.at) {
                 remaining -= r.cents;
             }
-            let bank = self.received.ok_or("待入账凭证")?;
+            let (bank_at, _) = bank.ok_or("待入账凭证")?;
             m.reversed_cents += reversal.cents;
-            if reversal.at < bank.at
-                || m.reversed_cents > bank.cents - remaining * self.rate / 10000
-            {
+            if reversal.at < bank_at || m.reversed_cents > gross - remaining * self.rate / 10000 {
                 return Err("待核对退款与扣回凭证");
             }
             status = "reversed";
         }
         m.net_cents = m.received_cents - m.reversed_cents - m.cost_cents - m.tax_cents;
-        m.outstanding_cents = (m.received_cents - m.reversed_cents - m.estimated_cents).max(0);
+        m.outstanding_cents = (gross - m.reversed_cents - m.estimated_cents).max(0);
         if m.outstanding_cents > 0 {
             status = "clawback_due"
-        } else if m.refunded_cents == self.amount && self.received.is_none() {
+        } else if m.refunded_cents == self.amount && bank.is_none() {
             status = "refunded"
         }
         Ok((status, m))
@@ -280,6 +299,82 @@ impl<'a> Statement<'a> {
         Ok((source, placed))
     }
 
+    fn evaluate(&self, share: Option<Share<'a>>) -> Result<(&'static str, Money), &'static str> {
+        if let Some(action) = self.action {
+            if action.state == ActionState::Reversed {
+                return Err("联盟转化已撤销，请核对退款与扣回");
+            }
+            if action.amount != self.amount {
+                return Err("联盟转化与订单金额不符");
+            }
+        }
+        let has_settlement = self.review.is_some()
+            || self.payout.is_some()
+            || self.received.is_some()
+            || !self.reversals.is_empty();
+        let Some(paid) = self.paid else {
+            if has_settlement || !self.refunds.is_empty() {
+                return Err("账证已到，待核实订单支付");
+            }
+            return Ok(("placed", Money::default()));
+        };
+        if !self.eligible {
+            if has_settlement {
+                return Err("不计佣订单存在结算记录");
+            }
+            return Ok(("excluded", Money::default()));
+        }
+        if self
+            .action
+            .is_some_and(|a| a.payout != self.amount * self.rate / 10000)
+        {
+            return Err("联盟转化与模拟计佣规则不符");
+        }
+        self.settle(paid, share)
+    }
+
+    pub(super) fn has_receipt(&self) -> bool {
+        self.received.is_some()
+    }
+
+    // Dry-run the same settlement used by the final order projection.
+    // A bad member must prevent allocation to every member of the batch.
+    pub(super) fn check_line(
+        &self,
+        line: &Line,
+        withdrawn_at: i64,
+        share: Option<Share<'a>>,
+        windows: &Windows,
+        contacts: &Contacts,
+    ) -> Result<(), &'static str> {
+        let (source, placed) = self.matched(windows, contacts)?;
+        let action = self.action.ok_or("待联盟转化凭证")?;
+        if self.conflict
+            || self.received.is_some()
+            || !self.paid.is_some_and(|paid| paid >= placed)
+            || self.paid_amount != self.amount
+            || !self.eligible
+            || action.state != ActionState::Approved
+            || action.id != line.action
+            || action.oid != line.order
+            || source != &line.source
+            || self.amount != line.sale_cents
+            || action.campaign_id != line.campaign_id
+            || action.action_tracker_id != line.action_tracker_id
+        {
+            return Err("转化、订单或来源不符");
+        }
+        let payout = self.payout.ok_or("待逐单拨款凭证")?;
+        if payout.at > withdrawn_at
+            || payout.cents != line.earnings_cents
+            || payout.cents > self.earned(withdrawn_at)
+        {
+            return Err("提现与逐单拨款不符");
+        }
+        self.evaluate(share)?;
+        Ok(())
+    }
+
     pub(super) fn row(
         &self,
         id: &Id,
@@ -295,7 +390,8 @@ impl<'a> Statement<'a> {
             "refunds":self.refunds,"reversals":self.reversals,
             "placed_at":self.placed,"paid_at":self.paid,"attributed_at":self.link,
             "reviewed_at":self.review.map(|e|e.at),"disbursed_at":self.payout.map(|e|e.at),
-            "received_at":self.received.map(|e|e.at)});
+            "withdrawal":self.share.map(|s|s.batch),
+            "received_at":self.received.map(|e|e.at).or_else(||self.share.map(|s|s.at))});
         let result = (|| {
             if duplicate || self.conflict {
                 return Err("凭证重复或记录冲突");
@@ -311,41 +407,13 @@ impl<'a> Statement<'a> {
                     l.decision_at = Some(l.decision_at.map_or(paid, |old| old.min(paid)));
                 }
             }
-            if let Some(action) = self.action {
-                if action.state == ActionState::Reversed {
-                    return Err("联盟转化已撤销，请核对退款与扣回");
-                }
-                if action.amount != self.amount {
-                    return Err("联盟转化与订单金额不符");
-                }
+            let result = self.evaluate(self.share)?;
+            if !matches!(result.0, "placed" | "excluded") {
+                sources
+                    .entry(source.clone())
+                    .or_default()
+                    .add(&result.1, self.lead.is_none());
             }
-            let has_settlement = self.review.is_some()
-                || self.payout.is_some()
-                || self.received.is_some()
-                || !self.reversals.is_empty();
-            let Some(paid) = self.paid else {
-                if has_settlement || !self.refunds.is_empty() {
-                    return Err("账证已到，待核实订单支付");
-                }
-                return Ok(("placed", Money::default()));
-            };
-            if !self.eligible {
-                if has_settlement {
-                    return Err("不计佣订单存在结算记录");
-                }
-                return Ok(("excluded", Money::default()));
-            }
-            if self
-                .action
-                .is_some_and(|a| a.payout != self.amount * self.rate / 10000)
-            {
-                return Err("联盟转化与模拟计佣规则不符");
-            }
-            let result = self.settle(paid)?;
-            sources
-                .entry(source.clone())
-                .or_default()
-                .add(&result.1, self.lead.is_none());
             Ok(result)
         })();
         let (status, reason, m) = match result {

@@ -42,6 +42,7 @@ jobs:
           python3 tests/referrals.py
           python3 tests/auto_referrals.py
           python3 tests/partner_sync.py
+          python3 tests/withdrawals.py
           python3 tests/capacity.py
           python3 tests/shopify.py
           python3 tests/hub.py
@@ -59,6 +60,7 @@ jobs:
           python3 tests/fleet_browser.py
           python3 tests/referrals_browser.py
           python3 tests/auto_referrals_browser.py
+          python3 tests/withdrawals_browser.py
           QCO_TEST_MEDIA=1 python3 tests/fleet.py
           python3 tests/campaign.py
           python3 tests/paired_flow.py

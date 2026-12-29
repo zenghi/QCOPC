@@ -39,7 +39,9 @@
 cargo build --locked --bin qcopc
 python3 -B tests/auto_referrals.py
 python3 -B tests/partner_sync.py
+python3 -B tests/withdrawals.py
 python3 -B tests/auto_referrals_browser.py
+python3 -B tests/withdrawals_browser.py
 ```
 
 演练主机的负责人可在 **工厂与仓储 → 自动转介对账 · 模拟** 查看提醒、来源收益、订单、匿名咨询和售后。展开 **查看凭证** 核对各阶段的编号和时间。页面每 5 秒读取一次，也可立即刷新。刷新不会推进模拟时间。浏览器测试模拟手机视口，主机仅监听本机回环地址。
@@ -55,7 +57,8 @@ python3 -B tests/auto_referrals_browser.py
 | 事件 | 模拟账本的处理 |
 |---|---|
 | `attribution`、`placed`、`paid` | 匹配归因、订单与支付。预计佣金按扣除退款后的订单金额乘费率，向下取整到分 |
-| `review`、`payout`、`received` | 审核、拨款、到账分别核对，阶段金额不可相加。到账须与拨款等额，每单仅支持一次审核、拨款、到账 |
+| `review`、`payout`、`received` | 审核、拨款、到账分别核对，阶段金额不可相加。逐单回单须与拨款等额，每单只允许一种入账方式 |
+| `withdrawal`、`bank` | 核对提现明细和独立银行流水。整批一致才分摊，不能与逐单回单并用 |
 | `refund`、`reversal` | 可分次退款和扣回。退款降低预计佣金，已到账的超额部分列为待扣回。收到扣回凭证才减少净佣金 |
 | `inquiry`、`answer` | 记录匿名咨询、答复和下一次复查时间。等待客户决定也会产生到期提醒 |
 | `ticket`、`accept`、`follow_up` | 厂商确认接手前由执行端负责。须有对应下单记录才能确认接手，接手后设置新的复查时间，凭回访凭证关闭工单 |
@@ -68,7 +71,7 @@ python3 -B tests/auto_referrals_browser.py
 
 - `QCO_BIND=127.0.0.1:0`，`QCO_DATA_DIR` 指向专用临时目录。自动演练使用 `automatic-demo/simulation.sqlite`，根目录已有 `qcopc.sqlite` 时拒绝启动。禁用设备配对，不能同时配置外部模型、节点、收件箱、ERP 导入或实发服务。
 - `QCO_PUBLISH_ALLOWLIST=模拟博客`，`QCO_PUBLISH_ACCOUNT=sim-channel`，`QCO_PUBLISH_URL=http://127.0.0.1:<端口>/sim/publish`。仅在演练进程设置 `QCO_SIM_VENDOR_TOKEN`。它与负责人 `QCO_TOKEN`、发布桥 `QCO_PUBLISH_TOKEN` 各用独立随机令牌，至少 32 个可见 ASCII 字符。
-- `POST /api/referrals/events` 只接受模拟厂商的 Bearer 令牌。发送 JSON `{"simulation":true,"as_of":1700000000,"events":[]}`，成功返回 `{"accepted":true}`，仅表示已接收。负责人用自己的 Bearer 令牌读取 `GET /api/referrals/auto`，核对 `sources`、`orders`、`leads`、`tickets` 和 `reminders`。两类令牌不能互换。
+- `POST /api/referrals/events` 只接受模拟厂商的 Bearer 令牌。发送 JSON `{"simulation":true,"as_of":1700000000,"events":[]}`，成功返回 `{"accepted":true}`，仅表示已接收。负责人用自己的 Bearer 令牌读取 `GET /api/referrals/auto`，核对 `sources`、`orders`、`withdrawals`、`leads`、`tickets` 和 `reminders`。两类令牌不能互换。
 - 每批最多 100 个事件、64 KiB。每个事件含 `type`、`at` 和对应字段，只用上文规定的 `sim-` 匿名编号、整数分和基点。时间为 Unix 秒，`at` 不晚于 `as_of`，复查时间须晚于对应事件。空数组可推进模拟时钟，不会发送外部通知。相同事件并发重放或重启后重送不重复入账。咨询、订单和工单合计最多 1000 条，去重后最多 16000 个事件。
 
 ### 重试与成交时间
@@ -82,7 +85,7 @@ python3 -B tests/auto_referrals_browser.py
 1. 主机只从已绑定的本机发布桥同一端口读取固定路径 `/Mediapartners/sim-fixture/Actions`。按 [分页说明](https://integrations.impact.com/partner-api-reference/readme/pagination.md)从 `Page=1` 起带 `PageSize`，以 `X-QCOPC-Snapshot` 指定批次号。不带任何凭证，不跟随重定向或接口提供的链接。只接收已通告批次。
 2. 核对每页摘要、位置、总数和字段后，暂存必要的匿名凭据与下一页页码。读失败时保留之前的账本，按退避时间和 `Retry-After` 重试当前页。重启可以继续读取。手机和桌面可查看待重试页及暂存行数。所有页面完成后一次性合并，重叠行不重复计佣。仅通告清单不会提前推进模拟时钟。
 3. 同批次同内容重放无副作用。批次号不能改绑其他内容。只允许一批在读，若源文件永久错误，模拟厂商可用新批次的 `replaces` 指明要替换的在途批次。原批次的晚到响应不能覆盖新结果。不同端口的服务不能续读旧批次。
-4. 同笔订单兼有厂商来源凭证与联盟转化时，来源、点击时间及双方明确给出的咨询号须一致。保留两张凭证，只算一单。已核实的支付会结束售前等待，后续撤佣不重新催单。模拟读取器不索取真实账号、提现文件或银行流水，多笔转化共用一张银行回单暂不支持。
+4. 同笔订单兼有厂商来源凭证与联盟转化时，来源、点击时间及双方明确给出的咨询号须一致。保留两张凭证，只算一单。已核实的支付会结束售前等待，后续撤佣不重新催单。模拟读取器不索取真实账号、提现文件或银行流水。
 
 ### 联盟转化快照的演练边界
 
@@ -92,6 +95,18 @@ python3 -B tests/auto_referrals_browser.py
 - 仅接受虚构的 `CampaignId=101`、`ActionTrackerId=1`、`Currency=CNY`。这里的 `Amount` 和 `Payout` 用至多两位小数的字符串，分别核对订单原值和按模拟费率计算的原佣金。固定佣金、跨币种和一般金额变更未实现，不能套用到真实项目。
 - 同一转化的 `PENDING`、`APPROVED` 快照共用一份来源凭证，不累计金额，不能代替支付、审核单、拨款或到账凭证。`REVERSED` 将转化转为待核，不能据此推断银行扣回。晚到的旧状态不能恢复计佣。
 - 已核实的支付会结束对应的等待购买提醒，即使该笔不计佣。缺支付的结算凭证、无资格订单的结算凭证均留待核实。下单记录冲突时，售后仍由执行端负责。
+
+### 合并提现与银行回单
+
+在 **自动转介对账 · 模拟 → 提现对账** 展开已到账的批次，可以核对每笔订单、联盟转化和来源。手机和桌面显示同一份账本。[批次测试](../tests/withdrawals.py)演示了两笔各 108 元的拨款，手续费 1.01 元，银行只入账一笔 214.99 元。两个来源分别收到 107.49 元和 107.50 元，净佣金再减各自的成本、税费和已扣回金额。
+
+[平台明细](https://help.impact.com/partner/what-would-you-like-to-learn-about/platform-features/reporting-for-partners/action-listing-for-a-paystub-report-for-partners.md)可将一份付款明细与多笔转化关联。[汇款证明](https://help.impact.com/partner/what-would-you-like-to-learn-about/platform-features/finance/finance-documents/mt103-explained.md)用于追踪发款。演练另需独立的银行记账事件。以下两类事件由同一个本机模拟服务推送，使用虚构的共用参考号，仅支持单账户、人民币、整批一次到账。真实平台与银行之间的编号映射、凭证验真、跨币种和非交易类收益均未接入。
+
+- `withdrawal` 提供 `batch`、`reference`、`currency=CNY`、`gross_cents`、`fee_cents` 及 1 至 100 条 `lines`。每行必须明示报表编号 `statement_oid`、厂商订单 `order`、转化 `action`、来源 `source`、项目 `campaign_id`、类型 `action_tracker_id`、订单原值 `sale_cents`、本次拨款 `earnings_cents`、额外成本 `cost_cents` 和税费 `tax_cents`。金额使用整数分。只接受已匹配支付、获批转化、审核单与拨款的完整批次。最多保留 1000 个提现批次、2000 行明细。
+- [提现明细中的 OID](https://help.impact.com/partner/what-would-you-like-to-learn-about/platform-features/finance/payments-withdrawals-and-balance/withdrawal-details-report-for-partners.md) 与 Actions 中的 Oid 定义不同。报表编号仅供追溯，可对应多个不同转化。用项目、事件类型、转化号核对转化，再按转化中的厂商订单号、来源和金额核对支付。仅完全一致的重叠行可去重，同笔转化不能重复归属。模拟样本显式给出映射，缺字段拒收，有字段但缺证明则待核。
+- `bank` 提供相同的批次、参考号与币种，另含唯一流水 `transaction`、实收 `credit_cents` 及 `status`。银行事件不能早于提现，提现不能早于各笔拨款。仅有提现单或银行 `pending` 时等待回单，`booked` 金额必须等于整批拨款减手续费。仅同日、同额不能核销。银行退回 `returned` 后整批暂停计入收益，重放旧回单不能恢复。
+- 任何一行缺证或冲突都暂停整批入账，其他独立批次照常核算。缺证可乱序补齐。先到的回单单列待核金额，不计入任何来源。重复推送、重排明细或重启不会多记一笔。与逐单回单冲突时双方均待核。订单通过 `withdrawal` 关联已核销的批次，保留空的逐单 `receipt`。
+- 手续费按各笔拨款比例先取整到分，剩余按小数余数从大到小分摊，余数相同时按转化号升序。来源到账已扣手续费。退款待扣回额仍按原拨款计算，最终全退并全额扣回后，手续费、成本和税费可能令净佣金为负。
 
 ## 从第一笔订单开始
 
