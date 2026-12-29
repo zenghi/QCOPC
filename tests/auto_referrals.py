@@ -4,6 +4,7 @@ Run after cargo build --locked --bin qcopc. No user account, model, external
 service, browser cookie or persistent business data is used.
 """
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
 import http.client
@@ -27,13 +28,14 @@ AUTO = "/referrals/auto"
 DAY = 86400
 
 
-def sale(source, at, key, lead=None):
+def sale(source, at, key, lead=None, *, checkout_at=None):
     order = "sim-" + key
     attribution = dict(type="attribution", at=at, order=order, source=source, proof="sim-proof-" + key)
     if lead:
         attribution["lead"] = lead
-    return [attribution, dict(type="placed", at=at+5, order=order, amount_cents=36000),
-            dict(type="paid", at=at+6, order=order, payment="sim-pay-" + key,
+    placed, paid = (at+5, at+6) if checkout_at is None else (checkout_at, checkout_at)
+    return [attribution, dict(type="placed", at=placed, order=order, amount_cents=36000),
+            dict(type="paid", at=paid, order=order, payment="sim-pay-" + key,
                  paid_cents=36000, eligible=True, rate_bps=3000)]
 
 
@@ -44,6 +46,51 @@ def settlement(order, at):
         dict(type="received", order=order, at=at+33*DAY, receipt=order+"-bank",
              received_cents=10800, cost_cents=800, tax_cents=0),
     ]
+
+
+@dataclass
+class Intent:
+    source: str
+    route: str
+    opened_at: int
+    lead: str | None = None
+    result: tuple | None = None
+
+
+class Merchant:
+    """Local-only seller. Keep the same vendor record when a request is retried."""
+    def __init__(self):
+        self.clock = lambda: int(time.time())
+        self.lock = threading.RLock()
+        self.intents = {}
+
+    def issue(self, source, route, lead=None):
+        token = "sim-" + secrets.token_hex(16)
+        with self.lock:
+            self.intents[token] = Intent(source, route, self.clock(), lead)
+        return token
+
+    def confirm(self, source, route, token):
+        # Freeze the facts before delivery, so concurrent clicks, retries and
+        # lost acknowledgements replay the identical IDs and business times.
+        with self.lock:
+            intent = self.intents.get(token)
+            if not intent or (intent.source, intent.route) != (source, route):
+                return None
+            if intent.result is None:
+                at = self.clock()
+                if route == "/question":
+                    lead = "sim-lead-" + secrets.token_hex(12)
+                    events = [dict(type="inquiry", lead=lead, source=source, at=at,
+                                   qualified=True, follow_up=at+60),
+                              dict(type="answer", lead=lead, at=at, follow_up=at+90)]
+                    response = dict(answer="可展示参数表，交易能力请向厂商核实。", lead=lead,
+                                    intent=self.issue(source, "/checkout", lead))
+                else:
+                    events = sale(source, intent.opened_at, secrets.token_hex(12), intent.lead, checkout_at=at)
+                    response = dict(order=events[-1]["order"])
+                intent.result = events, response
+            return intent.result
 
 
 class PublisherAndMerchant(BaseHTTPRequestHandler):
@@ -79,27 +126,33 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
             return self.send_error(404)
         post = next(p for _, p in host.posts if p["source"] == source)
         path = escape(post["checkout_path"])
+        if prefix not in ("/post", "/checkout"):
+            return self.send_error(404)
+        token = host.merchant.issue(source, "/question" if prefix == "/post" else "/checkout")
+        if self.headers.get("Accept") == "application/json":
+            return self.reply({"intent": token})
         if prefix == "/post":
             draft = post["draft"]
             return self.html(f'<h1>{escape(draft["title"])}</h1><article>{escape(draft["body"])}</article>'
                              f'<a href="{path}">前往模拟厂商</a>'
                              f'<form method="post" action="/question/{escape(source)}">'
-                             '<button name="topic" value="catalog">咨询产品展示</button></form>')
-        if prefix == "/checkout":
-            return self.html(f'<p>{escape(post["product"])} · 请核对厂商条款与价格</p>'
-                             f'<form method="post" action="{path}">'
-                             '<button name="confirm" value="yes">确认模拟购买</button></form>')
-        self.send_error(404)
+                             f'<button name="intent" value="{token}">咨询产品展示</button></form>')
+        self.offer(path, token, post["product"])
+
+    def offer(self, path, token, message):
+        self.html(f'<p>{escape(message)} · 请核对厂商条款与价格</p>'
+                  f'<form method="post" action="{path}">'
+                  f'<button name="intent" value="{token}">确认模拟购买</button></form>')
 
     def do_POST(self):
         host = self.server.host
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         form = self.headers.get_content_type() == "application/x-www-form-urlencoded"
         if form:
-            body = {b"topic=catalog": {"topic": "catalog"}, b"confirm=yes": {},
-                    b"lead=sim-lead": {"lead": "sim-lead"}}.get(raw)
-            if body is None:
+            match = re.fullmatch(rb"intent=(sim-[0-9a-f]{32})", raw)
+            if not match:
                 return self.send_error(400)
+            body = {"intent": match[1].decode()}
         else:
             body = json.loads(raw)
         auth = self.headers.get("Authorization")
@@ -114,27 +167,18 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
         if auth or source not in host.receipts:
             self.send_error(403)
             return
-        at = host.receipts[source]
-        if prefix == "/question" and body == {"topic": "catalog"}:
-            host.emit([dict(type="inquiry", lead="sim-lead", source=source, at=at,
-                            qualified=True, follow_up=at+60)])
-            host.emit([dict(type="answer", lead="sim-lead", at=at+1, follow_up=at+90)])
-            answer = "可展示参数表，交易能力请向厂商核实。"
-            if form:
-                return self.html(f'<p>{answer}请核对厂商条款与价格。</p>'
-                                 f'<form method="post" action="/checkout/{escape(source)}">'
-                                 '<button name="lead" value="sim-lead">确认模拟购买</button></form>')
-            self.reply({"lead": "sim-lead", "answer": answer})
-            return
-        if prefix == "/checkout" and body in ({}, {"lead": "sim-lead"}):
-            lead = body.get("lead")
-            events = sale(source, at, "assisted" if lead else "direct", lead)
-            host.emit(events)
-            if form:
-                return self.html(f'<p>模拟厂商已收款 · {escape(events[-1]["order"])}</p>')
-            self.reply({"order": events[-1]["order"]})
-            return
-        self.send_error(403)
+        if not isinstance(body, dict) or set(body) != {"intent"} or not isinstance(body["intent"], str):
+            return self.send_error(400)
+        result = host.merchant.confirm(source, prefix, body["intent"])
+        if result is None:
+            return self.send_error(403)
+        events, response = result
+        host.emit(events)
+        if not form:
+            return self.reply(response)
+        if prefix == "/question":
+            return self.offer("/checkout/" + escape(source), response["intent"], response["answer"])
+        self.html(f'<p>模拟厂商已收款 · <output>{escape(response["order"])}</output></p>')
 
 
 class Automatic(unittest.TestCase):
@@ -143,7 +187,8 @@ class Automatic(unittest.TestCase):
 
     def setUp(self):
         self.keys = {k: secrets.token_hex(32) for k in ("owner", "publisher", "vendor")}
-        self.posts, self.receipts, self.actions = [], {}, []
+        self.posts, self.receipts, self.actions = [], set(), []
+        self.merchant = Merchant()
         self.bad_receipt = None
         mock = self.mock = ThreadingHTTPServer((smoke.HOST, 0), PublisherAndMerchant)
         mock.host = self
@@ -238,29 +283,37 @@ class Automatic(unittest.TestCase):
         self.assertTrue(post["draft"]["body"].startswith("广告"))
         self.assertIn("佣金", post["draft"]["body"])
         self.assertIn(goal["product"], post["draft"]["body"])
-        self.receipts[source] = job["updated_at"]
+        self.receipts.add(source)
         return source, job["updated_at"]
 
-    def visit(self, path, data):
+    def visit(self, path, data=None, *, status=200):
         conn = http.client.HTTPConnection(smoke.HOST, self.mock.server_port, timeout=5)
         try:
-            conn.request("POST", path, json.dumps(data).encode())
+            conn.request("GET" if data is None else "POST", path,
+                         None if data is None else json.dumps(data).encode(),
+                         {"Accept": "application/json", "Content-Type": "application/json"})
             result = conn.getresponse()
-            self.assertEqual(result.status, 200)
-            return json.loads(result.read())
+            self.assertEqual(result.status, status)
+            if status == 200:
+                return json.loads(result.read())
         finally:
             conn.close()
 
-    def checkout(self, source, assisted=False):
-        post = next(p for _, p in self.posts if p["source"] == source)
-        payload = {}
+    def begin(self, source, assisted=False):
         if assisted:
-            answer = self.visit("/question/" + source, {"topic": "catalog"})
+            question = self.visit("/post/" + source)
+            answer = self.visit("/question/" + source, question)
             self.assertIn("参数表", answer["answer"])
-            payload["lead"] = answer["lead"]
-        result = self.visit(post["checkout_path"], payload)
-        self.assertEqual(result["order"], "sim-assisted" if assisted else "sim-direct")
-        return self.report()
+            return {"intent": answer["intent"]}
+        post = next(p for _, p in self.posts if p["source"] == source)
+        return self.visit(post["checkout_path"])
+
+    def checkout(self, source, assisted=False):
+        result = self.visit("/checkout/" + source, self.begin(source, assisted))
+        report = self.report()
+        row = next(o for o in report["orders"] if o["order"] == result["order"])
+        self.assertEqual((row["source"], bool(row["lead"])), (source, assisted))
+        return report
 
     def settle(self, order, at):
         return self.push(*settlement(order, at))
@@ -277,14 +330,94 @@ class Automatic(unittest.TestCase):
         self.assertEqual(len(second["leads"]), 1)
         summary, = second["sources"]
         self.assertEqual((summary["orders"], summary["direct"], summary["qualified_leads"]), (2, 1, 1))
-        for event, status in zip(settlement("sim-direct", t), ("approved", "disbursed", "received")):
+        direct_id = row["order"]
+        for event, status in zip(settlement(direct_id, t), ("approved", "disbursed", "received")):
             report = self.push(event)
-            row = next(o for o in report["orders"] if o["order"] == "sim-direct")
+            row = next(o for o in report["orders"] if o["order"] == direct_id)
             self.assertEqual(row["status"], status)
             self.assertEqual(row["received_cents"], 10800 if status == "received" else 0)
         self.assertEqual(report["sources"][0]["net_cents"], 10000)
         self.assertFalse(self.api("/referrals")["orders"])
         self.assertFalse(self.api("/state")["erp"]["orders"])
+
+    def test_independent_checkouts_keep_their_own_proofs_across_retries(self):
+        a, first = self.publish()
+        b, second = self.publish(title="第二篇")
+        now = max(first, second)+10
+        self.merchant.clock = lambda: now
+        for assisted in (False, True):
+            # Three distinct purchases in the same second, including two
+            # from one article. The first receives four concurrent submits.
+            path = "/checkout/" + a
+            payload = self.begin(a, assisted)
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                replies = list(workers.map(lambda _: self.visit(path, payload), range(4)))
+            self.assertTrue(all(reply == replies[0] for reply in replies))
+            self.checkout(a, assisted)
+            report = self.checkout(b, assisted)
+            rows = [o for o in report["orders"] if bool(o["lead"]) == assisted]
+            self.assertCountEqual([o["source"] for o in rows], [a, a, b])
+            self.assertTrue(all(o["placed_at"] == o["paid_at"] == now for o in rows))
+            for field in ("order", "payment", "proof"):
+                ids = [o[field] for o in report["orders"]]
+                self.assertTrue(all(ids))
+                self.assertEqual(len(set(ids)), len(ids))
+            self.assertEqual(len(report["leads"]), 3 if assisted else 0)
+            if assisted:
+                self.assertCountEqual([o["lead"] for o in rows], [l["lead"] for l in report["leads"]])
+            for summary in report["sources"]:
+                count = 2 if summary["source"] == a else 1
+                self.assertEqual(summary["direct"], count)
+                self.assertEqual(summary["qualified_leads"], count if assisted else 0)
+                self.assertEqual(summary["orders"], count * (2 if assisted else 1))
+                self.assertEqual(summary["estimated_cents"], summary["orders"]*10800)
+                self.assertEqual(summary["received_cents"], 0)
+            self.stop()
+            self.start()
+            now += 15
+            self.assertEqual(self.visit(path, payload), replies[0])
+            self.assertEqual(self.report(), report)
+
+    def test_checkout_is_bound_to_issued_source_and_answer(self):
+        a, _ = self.publish()
+        b, _ = self.publish(title="第二篇")
+        question = self.visit("/post/" + a)
+        self.visit("/checkout/" + a, question, status=403)
+        self.visit("/question/" + b, question, status=403)
+        answer = self.visit("/question/" + a, question)
+        self.assertEqual(self.visit("/question/" + a, question), answer)
+        payload = {"intent": answer["intent"]}
+        self.visit("/checkout/" + b, payload, status=403)
+        self.visit("/checkout/" + a, payload | {"lead": "sim-fake"}, status=400)
+        self.visit("/checkout/" + a, payload | {"at": 1}, status=400)
+        self.assertFalse(self.report()["orders"])
+        self.visit("/checkout/" + a, payload)
+        report = self.report()
+        row, = report["orders"]
+        lead, = report["leads"]
+        self.assertEqual((row["lead"], lead["lead"], row["source"]), (answer["lead"], answer["lead"], a))
+
+    def test_checkout_clock_expires_even_with_a_previously_opened_link(self):
+        source, published = self.publish()
+        cutoff = self.api("/state")["goals"][0]["publish_until"]
+        now = cutoff-10
+        self.assertGreater(now, published)
+        self.merchant.clock = lambda: now
+        attempts = [(at, self.begin(source, assisted)) for at in (cutoff-1, cutoff, cutoff+1)
+                    for assisted in (False, True)]
+        path = "/checkout/" + source
+        for now, payload in attempts:
+            result = self.visit(path, payload)
+            row = next(o for o in self.report()["orders"] if o["order"] == result["order"])
+            self.assertEqual((row["attributed_at"], row["placed_at"], row["paid_at"]), (cutoff-10, now, now))
+            self.assertEqual(row["status"], "estimated" if now < cutoff else "unverified")
+            self.assertEqual(row["estimated_cents"], 10800 if now < cutoff else 0)
+        report = self.report()
+        summary, = report["sources"]
+        self.assertEqual((len(report["orders"]), summary["orders"], summary["direct"]), (6, 2, 1))
+        self.assertEqual(summary["estimated_cents"], 21600)
+        self.visit(path, attempts[0][1])
+        self.assertEqual(self.report(), report)
 
     def test_late_attribution_concurrent_replay_and_conflict(self):
         source, t = self.publish()
@@ -402,15 +535,15 @@ class Automatic(unittest.TestCase):
 
     def test_refund_clawback_and_handoff(self):
         source, t = self.publish()
-        self.checkout(source)
-        self.settle("sim-direct", t)
-        first = dict(type="refund", order="sim-direct", at=t+34*DAY, proof="sim-part", refund_cents=12000)
+        direct = self.checkout(source)["orders"][0]["order"]
+        self.settle(direct, t)
+        first = dict(type="refund", order=direct, at=t+34*DAY, proof="sim-part", refund_cents=12000)
         report = self.push(first, first)
         row, = report["orders"]
         self.assertEqual((row["estimated_cents"], row["outstanding_cents"], row["net_cents"]),
                          (7200, 3600, 10000))
         self.assertEqual(row["status"], "clawback_due")
-        clawback = dict(type="reversal", order="sim-direct", at=t+35*DAY, proof="sim-back",
+        clawback = dict(type="reversal", order=direct, at=t+35*DAY, proof="sim-back",
                         reversal_cents=3600)
         result = self.push(clawback)
         self.assertEqual(result["sources"][0]["net_cents"], 6400)
@@ -421,7 +554,7 @@ class Automatic(unittest.TestCase):
         self.assertEqual((summary["refunded_cents"], summary["reversed_cents"],
                           summary["outstanding_cents"], summary["net_cents"]), (36000, 10800, 0, -800))
         now = t+38*DAY
-        ticket = dict(type="ticket", order="sim-direct", ticket="sim-ticket", at=now, follow_up=now+10)
+        ticket = dict(type="ticket", order=direct, ticket="sim-ticket", at=now, follow_up=now+10)
         waiting = self.push(ticket, as_of=now+20)
         self.assertIsNone(waiting["tickets"][0]["accepted_at"])
         self.assertEqual(len(waiting["reminders"]), 1)
@@ -505,10 +638,11 @@ class Automatic(unittest.TestCase):
         first, t = self.publish()
         second, t2 = self.publish(title="第二篇")
         self.assertNotEqual(first, second)
-        self.checkout(first)
-        self.checkout(second, assisted=True)
-        self.settle("sim-direct", t)
-        refund = dict(type="refund", order="sim-assisted", proof="sim-return", at=t2+20*DAY+6,
+        direct = self.checkout(first)["orders"][0]["order"]
+        both = self.checkout(second, assisted=True)
+        assisted = next(o for o in both["orders"] if o["lead"])
+        self.settle(direct, t)
+        refund = dict(type="refund", order=assisted["order"], proof="sim-return", at=t2+20*DAY+6,
                       refund_cents=36000)
         report = self.push(refund)
         grouped = {r["source"]: r for r in report["sources"]}
@@ -518,7 +652,7 @@ class Automatic(unittest.TestCase):
         self.assertEqual((grouped[first]["refunded_cents"], grouped[second]["refunded_cents"]), (0, 36000))
         self.assertEqual(grouped[second]["estimated_cents"], 0)
         # The lead belongs to the other post and cannot sponsor this order.
-        wrong = self.push(*sale(first, max(t, t2)+10, "mixed", "sim-lead"))
+        wrong = self.push(*sale(first, max(t, t2)+10, "mixed", assisted["lead"]))
         mixed = next(o for o in wrong["orders"] if o["order"] == "sim-mixed")
         self.assertEqual((mixed["status"], mixed["estimated_cents"]), ("unverified", 0))
 

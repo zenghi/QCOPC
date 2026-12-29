@@ -41,6 +41,7 @@ jobs:
           python3 tests/erp.py
           python3 tests/referrals.py
           python3 tests/auto_referrals.py
+          python3 tests/partner_sync.py
           python3 tests/capacity.py
           python3 tests/shopify.py
           python3 tests/hub.py

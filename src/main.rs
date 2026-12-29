@@ -141,6 +141,9 @@ async fn main() -> Result<()> {
     if tokens.owner.is_none() {
         println!("仅本机访问，设置 QCO_TOKEN 可启用身份验证。")
     }
+    if demo {
+        tokio::spawn(app.clone().run_sim_statements());
+    }
     tokio::spawn(app.clone().run());
     tokio::spawn(app.clone().run_assignments());
     axum::serve(socket, routes(app, tokens))

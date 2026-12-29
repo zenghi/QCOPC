@@ -105,29 +105,20 @@ impl<'a> Statement<'a> {
                 proof,
                 ..
             } => {
-                self.source = Some(source);
-                self.lead = lead.as_ref();
-                self.proof = Some(proof);
-                self.link.replace(at).is_some()
+                let duplicate = self.proof.replace(proof).is_some();
+                duplicate || self.merge_source(at, source, lead.as_ref())
             }
             Partner { action, lead } => {
-                if let Some(prev) = self.action {
-                    if action.state > prev.state {
-                        self.action = Some(action);
-                    }
+                let changed = self.action.is_some_and(|prev| {
                     prev.id != action.id
-                        || prev.sub_id1 != action.sub_id1
-                        || prev.amount != action.amount
-                        || prev.payout != action.payout
-                        || self.link != Some(at)
-                        || self.lead != lead.as_ref()
-                } else {
+                        || (prev.state != ActionState::Reversed
+                            && action.state != ActionState::Reversed
+                            && (prev.amount != action.amount || prev.payout != action.payout))
+                });
+                if self.action.is_none_or(|prev| action.state > prev.state) {
                     self.action = Some(action);
-                    self.source = Some(&action.sub_id1);
-                    self.lead = lead.as_ref();
-                    self.proof = Some(&action.id);
-                    self.link.replace(at).is_some()
                 }
+                changed || self.merge_source(at, &action.sub_id1, lead.as_ref())
             }
             Review {
                 statement,
@@ -173,6 +164,22 @@ impl<'a> Statement<'a> {
             }
             _ => unreachable!("non-order event"),
         };
+    }
+
+    // A merchant link and a network conversion are independent supporting
+    // records. Agreeing evidence must not erase an answered inquiry or count
+    // twice. Disagreement on source, click time or explicit lead is a hold.
+    fn merge_source(&mut self, at: i64, source: &'a Id, lead: Option<&'a Id>) -> bool {
+        if self.link.is_some_and(|t| t != at)
+            || self.source.is_some_and(|s| s != source)
+            || self.lead.zip(lead).is_some_and(|(a, b)| a != b)
+        {
+            return true;
+        }
+        self.source = Some(source);
+        self.link = Some(at);
+        self.lead = self.lead.or(lead);
+        false
     }
 
     fn earned(&self, at: i64) -> i64 {
@@ -282,8 +289,8 @@ impl<'a> Statement<'a> {
         sources: &mut Sources,
     ) -> Value {
         let mut value = json!({"order":id,"source":self.source,"lead":self.lead,"amount_cents":self.amount,
-            "action_state":self.action.map(|a| &a.state),
-            "payment":self.payment,"proof":self.proof,"statement":self.review.map(|e|e.id),
+            "action_state":self.action.map(|a| &a.state),"action_id":self.action.map(|a| &a.id),
+            "payment":self.payment,"proof":self.proof.or_else(|| self.action.map(|a| &a.id)),"statement":self.review.map(|e|e.id),
             "payout":self.payout.map(|e|e.id),"receipt":self.received.map(|e|e.id),
             "refunds":self.refunds,"reversals":self.reversals,
             "placed_at":self.placed,"paid_at":self.paid,"attributed_at":self.link,
@@ -294,6 +301,16 @@ impl<'a> Statement<'a> {
                 return Err("凭证重复或记录冲突");
             }
             let (source, placed) = self.matched(windows, contacts)?;
+            // A voided conversion or a commission dispute does not make a
+            // confirmed buyer an unanswered prospect again.
+            if let Some(paid) = self.paid {
+                if paid < placed || self.amount != self.paid_amount {
+                    return Err("核对支付时间和金额");
+                }
+                if let Some(l) = self.lead.and_then(|key| contacts.leads.get_mut(key)) {
+                    l.decision_at = Some(l.decision_at.map_or(paid, |old| old.min(paid)));
+                }
+            }
             if let Some(action) = self.action {
                 if action.state == ActionState::Reversed {
                     return Err("联盟转化已撤销，请核对退款与扣回");
@@ -312,14 +329,6 @@ impl<'a> Statement<'a> {
                 }
                 return Ok(("placed", Money::default()));
             };
-            if paid < placed || self.amount != self.paid_amount {
-                return Err("核对支付时间和金额");
-            }
-            // A verified buyer has made a decision even if the merchant
-            // excludes the order or accounting still needs more evidence.
-            if let Some(l) = self.lead.and_then(|key| contacts.leads.get_mut(key)) {
-                l.decision_at = Some(l.decision_at.map_or(paid, |old| old.min(paid)));
-            }
             if !self.eligible {
                 if has_settlement {
                     return Err("不计佣订单存在结算记录");

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod partner;
 mod settlement;
+mod statements;
 use settlement::{Sources, Statement};
 
 pub(super) fn routes() -> Router<Engine> {
@@ -33,6 +34,7 @@ struct Delivery {
     simulation: bool,
     as_of: i64,
     events: Vec<Event>,
+    statement: Option<statements::Manifest>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -40,6 +42,8 @@ struct Delivery {
 struct Stream {
     as_of: i64,
     events: BTreeSet<Event>,
+    #[serde(default)]
+    statements: statements::Feed,
 }
 
 #[derive(Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -292,13 +296,27 @@ impl Contacts {
 }
 
 impl Stream {
-    fn merge(&mut self, delivery: Delivery) -> Validation<()> {
+    fn load(saved: Option<&str>) -> Validation<Self> {
+        match saved {
+            None => Ok(Self::default()),
+            Some(s) => serde_json::from_str(s).map_err(|_| "模拟记录无法读取，原记录已保留".into()),
+        }
+    }
+
+    fn merge(&mut self, delivery: Delivery, target: &str) -> Validation<()> {
         require(
             delivery.simulation
                 && (1..=END).contains(&delivery.as_of)
                 && delivery.events.len() <= 100,
             "请检查演练标志、时钟与批次大小",
         )?;
+        if let Some(manifest) = delivery.statement {
+            self.statements.queue(manifest, delivery.as_of, target)?;
+            // Announcing a statement is not a tick of the business clock.
+            if delivery.events.is_empty() {
+                return Ok(());
+            }
+        }
         // A child may be delivered first. Reject impossible timestamps if
         // the parent is already known, including parents in this same batch.
         let mut queries = BTreeMap::new();
@@ -457,6 +475,7 @@ impl Stream {
             json!({"simulation":true,"as_of":self.as_of,"orders":rows,"sources":sources,
             "leads":contacts.leads.into_values().collect::<Vec<_>>(),
             "tickets":contacts.tickets.into_values().collect::<Vec<_>>(),
+            "statement_sync":self.statements.status(),
             "reminders":contacts.reminders}),
         )
     }
@@ -464,19 +483,16 @@ impl Stream {
 
 fn process(engine: Engine, delivery: Option<Delivery>) -> Response {
     let push = delivery.is_some();
+    let wake = delivery.as_ref().is_some_and(|d| d.statement.is_some());
     let result = engine.store.vendor_demo(|ledger, saved| {
-        let mut stream = match saved {
-            None => Stream::default(),
-            Some(s) => {
-                serde_json::from_str::<Stream>(s).map_err(|_| "模拟记录无法读取，原记录已保留")?
-            }
-        };
-        let before = (stream.as_of, stream.events.len());
+        let mut stream = Stream::load(saved)?;
+        let version = |s: &Stream| (s.as_of, s.events.len(), s.statements.count());
+        let before = version(&stream);
         if let Some(data) = delivery {
-            stream.merge(data)?;
+            stream.merge(data, &engine.target)?;
         }
         let report = stream.project(ledger)?;
-        let update = if before != (stream.as_of, stream.events.len()) {
+        let update = if before != version(&stream) {
             Some(serde_json::to_string(&stream).map_err(|_| WRITE_FAILED)?)
         } else {
             None
@@ -491,7 +507,12 @@ fn process(engine: Engine, delivery: Option<Delivery>) -> Response {
         ))
     });
     match result {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            if wake {
+                engine.statement_wake.notify_one();
+            }
+            Json(v).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
     }
 }
@@ -503,7 +524,10 @@ async fn deliver(
     data: Result<Json<Delivery>, JsonRejection>,
 ) -> Response {
     if let Ok(Json(batch)) = data {
-        if !engine.bridges.sensitive(&json!(&batch.events)) {
+        if !engine
+            .bridges
+            .sensitive(&json!((&batch.events, &batch.statement)))
+        {
             return process(engine, Some(batch));
         }
     }

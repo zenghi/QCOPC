@@ -14,7 +14,7 @@
 4. 从 **宣发与获客** 导出内容，在 **通用委派** 生成经营日报。日报按首页待处理清单列出异常及编号，含制作受阻和等候节点。配置手机之前请先设置独立身份验证和私有 HTTPS 入口。
 5. 打开 **工厂与仓储 → [转介对账演练](docs/erp.md#转介对账演练) → 合并模拟样例**，查看匿名咨询、厂商订单、佣金、退款和售后复查。演练只处理模拟数据，不计入经营收入。
 
-要验证**无需逐笔导入**的流程，按[自动转介对账演练](docs/erp.md#自动转介对账演练)运行本地测试。模拟博客按排期接收含佣金披露的内容，模拟买家可直接下单或先咨询。厂商模拟服务推送订单凭证，工作台按来源汇总净佣金，跟踪退款扣回与售后。此入口仅在隔离演练主机显示，无对外发布、交易或真实收入。
+要验证**无需逐笔导入**的流程，按[自动转介对账演练](docs/erp.md#自动转介对账演练)运行本地测试。模拟博客按排期接收含佣金披露的内容，模拟买家可直接下单或先咨询。厂商模拟服务推送订单凭证和对账批次，工作台可在重启后续读未完成的账单页，按来源汇总净佣金，跟踪退款扣回与售后。此入口仅在隔离演练主机显示，无对外发布、交易或真实收入。
 
 ### 让 Agent 自动分工
 
@@ -72,7 +72,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo build --locked --bins
-for t in smoke workers bridge assignments fleet pairing node_auto erp referrals auto_referrals capacity shopify hub update social inbox
+for t in smoke workers bridge assignments fleet pairing node_auto erp referrals auto_referrals partner_sync capacity shopify hub update social inbox
 do
   python3 -B tests/$t.py || exit 1
 done

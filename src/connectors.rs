@@ -334,6 +334,16 @@ impl Connectors {
             })
     }
 
+    /// Never attach the publisher credential or follow provider-supplied URLs.
+    pub(crate) fn simulation_actions(&self) -> Option<reqwest::RequestBuilder> {
+        if !self.is_local_rehearsal() {
+            return None;
+        }
+        let mut url = self.publisher.as_ref()?.url.clone();
+        url.set_path("/Mediapartners/sim-fixture/Actions");
+        Some(self.client.get(url).timeout(Duration::from_secs(5)))
+    }
+
     /// Bind the owner's consent to a named account profile and the bridge URL.
     /// The address itself must not enter the owner API or the ledger.
     pub fn publish_target(&self, account: &str) -> Result<String> {
@@ -580,7 +590,11 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
 }
 
-async fn read_json<T: DeserializeOwned>(mut response: Response) -> Option<T> {
+async fn read_json<T: DeserializeOwned>(response: Response) -> Option<T> {
+    serde_json::from_slice(&read_body(response).await?).ok()
+}
+
+pub(crate) async fn read_body(mut response: Response) -> Option<Vec<u8>> {
     const LIMIT: usize = 128 * 1024;
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
@@ -589,7 +603,7 @@ async fn read_json<T: DeserializeOwned>(mut response: Response) -> Option<T> {
         }
         buf.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&buf).ok()
+    Some(buf)
 }
 
 #[cfg(test)]

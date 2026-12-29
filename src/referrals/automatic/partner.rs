@@ -34,7 +34,7 @@ impl Action {
         self.campaign_id == 101
             && self.action_tracker_id == 1
             && self.currency == "CNY"
-            && self.amount > 0
+            && (self.amount > 0 || self.state == ActionState::Reversed)
             && self.payout <= self.amount
     }
 }

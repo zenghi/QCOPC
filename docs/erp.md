@@ -33,11 +33,12 @@
 
 ### 运行与查看
 
-在源码根目录用 Rust 和 Python 3.12 运行。两组测试都会启动临时主机和模拟服务，无需手填令牌或导入对账单。浏览器测试另需按 [CI 的安装步骤](../.github/workflows/ci.yml) 准备 Playwright 和 Chromium，在 320、390、1280 像素宽度下检查页面。脚本结束后停止服务并清理临时目录。
+在源码根目录用 Rust 和 Python 3.12 运行。三组测试都会启动临时主机和模拟服务，无需手填令牌或导入对账单。浏览器测试另需按 [CI 的安装步骤](../.github/workflows/ci.yml) 准备 Playwright 和 Chromium，在 320、390、1280 像素宽度下检查页面。脚本结束后停止服务并清理临时目录。
 
 ```bash
 cargo build --locked --bin qcopc
 python3 -B tests/auto_referrals.py
+python3 -B tests/partner_sync.py
 python3 -B tests/auto_referrals_browser.py
 ```
 
@@ -70,12 +71,25 @@ python3 -B tests/auto_referrals_browser.py
 - `POST /api/referrals/events` 只接受模拟厂商的 Bearer 令牌。发送 JSON `{"simulation":true,"as_of":1700000000,"events":[]}`，成功返回 `{"accepted":true}`，仅表示已接收。负责人用自己的 Bearer 令牌读取 `GET /api/referrals/auto`，核对 `sources`、`orders`、`leads`、`tickets` 和 `reminders`。两类令牌不能互换。
 - 每批最多 100 个事件、64 KiB。每个事件含 `type`、`at` 和对应字段，只用上文规定的 `sim-` 匿名编号、整数分和基点。时间为 Unix 秒，`at` 不晚于 `as_of`，复查时间须晚于对应事件。空数组可推进模拟时钟，不会发送外部通知。相同事件并发重放或重启后重送不重复入账。咨询、订单和工单合计最多 1000 条，去重后最多 16000 个事件。
 
+### 重试与成交时间
+
+每次新结账由模拟厂商签发绑定来源的独立意向。确认时生成厂商订单、支付和归因凭证，咨询另有匿名编号。同一意向遇到重试或并发提交会重放原凭证。重新进入结账属于新的意向，即使发生在同一秒。下单和支付用厂商确认时间，提前打开页面不能绕过授权截止。模拟厂商的意向缓存只在测试服务内存中，工作台的账本和读取进度则持久保存。
+
+### 多页只读对账
+
+[演练脚本](../tests/partner_sync.py)用受限的模拟厂商令牌向事件接口推送 `statement`，可同批附带支付等独立事件。清单由本地服务生成，包含 `id`（唯一的 `sim-` 批次号）、`page_size`、`total` 和 `sha256`（按页排列的原始响应体小写十六进制摘要）。每批 1–1000 行，每页 1–100 行且不超过 128 KiB，最多 100 页。每个演练目录最多保留 1000 个批次号。清单和快照头是本项目的模拟协议。
+
+1. 主机只从已绑定的本机发布桥同一端口读取固定路径 `/Mediapartners/sim-fixture/Actions`。按 [分页说明](https://integrations.impact.com/partner-api-reference/readme/pagination.md)从 `Page=1` 起带 `PageSize`，以 `X-QCOPC-Snapshot` 指定批次号。不带任何凭证，不跟随重定向或接口提供的链接。只接收已通告批次。
+2. 核对每页摘要、位置、总数和字段后，暂存必要的匿名凭据与下一页页码。读失败时保留之前的账本，按退避时间和 `Retry-After` 重试当前页。重启可以继续读取。手机和桌面可查看待重试页及暂存行数。所有页面完成后一次性合并，重叠行不重复计佣。仅通告清单不会提前推进模拟时钟。
+3. 同批次同内容重放无副作用。批次号不能改绑其他内容。只允许一批在读，若源文件永久错误，模拟厂商可用新批次的 `replaces` 指明要替换的在途批次。原批次的晚到响应不能覆盖新结果。不同端口的服务不能续读旧批次。
+4. 同笔订单兼有厂商来源凭证与联盟转化时，来源、点击时间及双方明确给出的咨询号须一致。保留两张凭证，只算一单。已核实的支付会结束售前等待，后续撤佣不重新催单。模拟读取器不索取真实账号、提现文件或银行流水，多笔转化共用一张银行回单暂不支持。
+
 ### 联盟转化快照的演练边界
 
-测试中的单页只读服务参照 [Impact Partner API v16 的 Actions](https://integrations.impact.com/partner-api-reference/reference/actions/actions.md) 和 [Action 字段](https://integrations.impact.com/partner-api-reference/reference/actions/models.md)。模拟读取器仅取匿名字段，将 `ReferringDate` 转成事件 `at`，以 `type=partner` 和 `action` 对象替代单独的 `attribution`。不传原始响应、客户字段、访问密钥或增量金额。
+单页样例和多页读取器参照 [Impact Partner API v16 的 Actions](https://integrations.impact.com/partner-api-reference/reference/actions/actions.md) 和 [Action 字段](https://integrations.impact.com/partner-api-reference/reference/actions/models.md)。模拟读取器仅取匿名字段，将 `ReferringDate` 转成事件 `at`，以 `type=partner` 和 `action` 对象记录联盟来源。其他客户字段、原始响应和增量金额不写入账本。
 
 - `Id` 是转化凭证，`Oid` 对应模拟厂商订单，`SubId1` 必须能匹配发布来源。三者都须用 `sim-` 编号。真实项目能否在链接中使用来源参数须单独确认。
-- 仅接受虚构的 `CampaignId=101`、`ActionTrackerId=1`、`Currency=CNY`。这里的 `Amount` 和 `Payout` 用至多两位小数的字符串，分别核对订单原值和按模拟费率计算的原佣金。固定佣金、跨币种、金额变更和多页同步未实现，不能套用到真实项目。
+- 仅接受虚构的 `CampaignId=101`、`ActionTrackerId=1`、`Currency=CNY`。这里的 `Amount` 和 `Payout` 用至多两位小数的字符串，分别核对订单原值和按模拟费率计算的原佣金。固定佣金、跨币种和一般金额变更未实现，不能套用到真实项目。
 - 同一转化的 `PENDING`、`APPROVED` 快照共用一份来源凭证，不累计金额，不能代替支付、审核单、拨款或到账凭证。`REVERSED` 将转化转为待核，不能据此推断银行扣回。晚到的旧状态不能恢复计佣。
 - 已核实的支付会结束对应的等待购买提醒，即使该笔不计佣。缺支付的结算凭证、无资格订单的结算凭证均留待核实。下单记录冲突时，售后仍由执行端负责。
 

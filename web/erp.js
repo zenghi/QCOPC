@@ -342,8 +342,11 @@ function openReferrals(){
 }
 
 // Automatic evidence is read-only and never merged with imported examples.
-function automaticReport({as_of,sources,orders,leads,tickets,reminders}){
-  if(!as_of&&!sources.length)return empty('等待本地模拟厂商推送订单和归因凭证。');
+function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement_sync}){
+  const pending=statement_sync?.pending;
+  const progress=pending?`<p class="ref-code" role="status">模拟账单 ${esc(pending.id)} · 第 ${fmt(pending.next_page)}/${fmt(pending.pages)} 页${pending.retry_at?'待自动重试':'读取中'}，已暂存 ${fmt(pending.staged)} 行。整批通过后更新归因。</p>`:
+    statement_sync?.completed?`<p class="ref-code">最近核对的模拟账单 · ${esc(statement_sync.completed)}</p>`:'';
+  if(!as_of&&!sources.length)return progress||empty('等待本地模拟厂商推送订单和归因凭证。');
   const states={
     unverified:['待核实','amber'],placed:['已下单','quiet'],excluded:['不计佣','quiet'],
     estimated:['已支付 · 待审核','blue'],approved:['已审核','blue'],disbursed:['已拨款 · 待到账','blue'],
@@ -361,6 +364,7 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders}){
   const evidenceRows=o=>{
     const rows=[['归因',o.proof,o.attributed_at],['支付',o.payment,o.paid_at],['审核',o.statement,o.reviewed_at],
       ['拨款',o.payout,o.disbursed_at],['到账',o.receipt,o.received_at]];
+    if(o.action_id&&o.action_id!==o.proof)rows.push(['联盟转化',o.action_id,o.attributed_at]);
     for(const item of o.refunds)rows.push(['退款',item.id,item.at,item.cents]);
     for(const item of o.reversals)rows.push(['扣回',item.id,item.at,item.cents]);
     return rows.filter(([,id])=>id).sort((a,b)=>a[2]-b[2]).map(([key,id,at,cents])=>
@@ -379,7 +383,7 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders}){
       ${evidence?`<details data-order="${esc(o.order)}"><summary>查看凭证</summary>
         ${o.placed_at?`<p>下单时间 ${referralDate(o.placed_at)}</p>`:''}${evidence}</details>`:''}`);
   };
-  return `<p>${as_of?'模拟时间 '+referralDate(as_of)+' · ':''}各阶段金额不可相加</p>
+  return `${progress}<p>${as_of?'模拟时间 '+referralDate(as_of)+' · ':''}各阶段金额不可相加</p>
     ${referralReminders(reminders)}
     <h3>来源收益 · ${sources.length} 个来源</h3>
     ${sources.map(sourceRow).join('')}

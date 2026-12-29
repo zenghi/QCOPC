@@ -17,6 +17,7 @@ use std::{
 #[derive(Clone)]
 pub struct Engine {
     pub referral_simulation: bool,
+    pub(crate) statement_wake: Arc<tokio::sync::Notify>,
     pub store: Arc<Store>,
     pub bridges: Connectors,
     pub fleet: crate::fleet::Fleet,
@@ -118,6 +119,7 @@ impl Engine {
         };
         Self {
             referral_simulation: false,
+            statement_wake: Default::default(),
             store: Arc::new(store),
             model_profile: bridges.model_profile(),
             bridges,
