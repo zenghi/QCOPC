@@ -466,9 +466,9 @@ impl Engine {
     }
     // Check after the lease commit, and again after preparing a publication.
     // Never hold the ledger lock across a network call.
-    fn permit_execution(&self, job: &Job) -> Validation<bool> {
+    fn execution_permitted(&self, job: &Job) -> (bool, i64) {
         let publishing = job.status == Status::Publishing;
-        let (permitted, checked_at) = self.store.read(|l| {
+        self.store.read(|l| {
             let owns = l
                 .jobs
                 .iter()
@@ -480,7 +480,11 @@ impl Engine {
                 && job.expires > t
                 && goal.is_some_and(|g| !g.paused && (!publishing || !g.expired_at(t)));
             (permitted, t)
-        });
+        })
+    }
+
+    fn permit_execution(&self, job: &Job) -> Validation<bool> {
+        let (permitted, checked_at) = self.execution_permitted(job);
         if permitted {
             return Ok(true);
         }
@@ -523,7 +527,14 @@ impl Engine {
                     if !self.permit_execution(&job)? {
                         return Ok(());
                     }
-                    post.send().await
+                    if self.referral_simulation {
+                        // A lost response may already represent a publication.
+                        // Never mark this job unsent if permission has lapsed.
+                        post.send_simulation(|| self.execution_permitted(&job).0)
+                            .await
+                    } else {
+                        post.send().await
+                    }
                 }
                 Err(err) => Err(err),
             };

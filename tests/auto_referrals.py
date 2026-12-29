@@ -4,7 +4,6 @@ Run after cargo build --locked --bin qcopc. No user account, model, external
 service, browser cookie or persistent business data is used.
 """
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
 import http.client
@@ -21,22 +20,13 @@ import time
 import unittest
 
 import smoke
+from sim_merchant import Merchant, sale
+from sim_publisher import Publisher
 
 
 EVENTS = "/referrals/events"
 AUTO = "/referrals/auto"
 DAY = 86400
-
-
-def sale(source, at, key, lead=None, *, checkout_at=None):
-    order = "sim-" + key
-    attribution = dict(type="attribution", at=at, order=order, source=source, proof="sim-proof-" + key)
-    if lead:
-        attribution["lead"] = lead
-    placed, paid = (at+5, at+6) if checkout_at is None else (checkout_at, checkout_at)
-    return [attribution, dict(type="placed", at=placed, order=order, amount_cents=36000),
-            dict(type="paid", at=paid, order=order, payment="sim-pay-" + key,
-                 paid_cents=36000, eligible=True, rate_bps=3000)]
 
 
 def settlement(order, at):
@@ -48,52 +38,15 @@ def settlement(order, at):
     ]
 
 
-@dataclass
-class Intent:
-    source: str
-    route: str
-    opened_at: int
-    lead: str | None = None
-    result: tuple | None = None
-
-
-class Merchant:
-    """Local-only seller. Keep the same vendor record when a request is retried."""
-    def __init__(self):
-        self.clock = lambda: int(time.time())
-        self.lock = threading.RLock()
-        self.intents = {}
-
-    def issue(self, source, route, lead=None):
-        token = "sim-" + secrets.token_hex(16)
-        with self.lock:
-            self.intents[token] = Intent(source, route, self.clock(), lead)
-        return token
-
-    def confirm(self, source, route, token):
-        # Freeze the facts before delivery, so concurrent clicks, retries and
-        # lost acknowledgements replay the identical IDs and business times.
-        with self.lock:
-            intent = self.intents.get(token)
-            if not intent or (intent.source, intent.route) != (source, route):
-                return None
-            if intent.result is None:
-                at = self.clock()
-                if route == "/question":
-                    lead = "sim-lead-" + secrets.token_hex(12)
-                    events = [dict(type="inquiry", lead=lead, source=source, at=at,
-                                   qualified=True, follow_up=at+60),
-                              dict(type="answer", lead=lead, at=at, follow_up=at+90)]
-                    response = dict(answer="可展示参数表，交易能力请向厂商核实。", lead=lead,
-                                    intent=self.issue(source, "/checkout", lead))
-                else:
-                    events = sale(source, intent.opened_at, secrets.token_hex(12), intent.lead, checkout_at=at)
-                    response = dict(order=events[-1]["order"])
-                intent.result = events, response
-            return intent.result
-
-
 class PublisherAndMerchant(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        # The test HTTP server can outlive a workspace. Pin each connection
+        # before reading even its headers, and never write through a new host.
+        host = self.server.host
+        self.publisher = host.publisher
+        self.merchant = host.merchant
+
     def log_message(self, *args):
         pass
 
@@ -122,13 +75,15 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
         if self.path == "/Mediapartners/sim-fixture/Actions":
             return self.reply({"@page": "1", "@numpages": "1", "Actions": host.actions})
         prefix, _, source = self.path.rpartition("/")
-        if source not in host.receipts:
+        post = self.publisher.lookup(source)
+        if post is None:
             return self.send_error(404)
-        post = next(p for _, p in host.posts if p["source"] == source)
         path = escape(post["checkout_path"])
         if prefix not in ("/post", "/checkout"):
             return self.send_error(404)
-        token = host.merchant.issue(source, "/question" if prefix == "/post" else "/checkout")
+        token = self.merchant.issue(source, "/question" if prefix == "/post" else "/checkout")
+        if token is None:
+            return self.send_error(503)
         if self.headers.get("Accept") == "application/json":
             return self.reply({"intent": token})
         if prefix == "/post":
@@ -147,6 +102,8 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
     def do_POST(self):
         host = self.server.host
         raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.publisher is not host.publisher or self.merchant is not host.merchant:
+            return self.send_error(409)
         form = self.headers.get_content_type() == "application/x-www-form-urlencoded"
         if form:
             match = re.fullmatch(rb"intent=(sim-[0-9a-f]{32})", raw)
@@ -156,24 +113,28 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
         else:
             body = json.loads(raw)
         auth = self.headers.get("Authorization")
-        if self.path == "/sim/publish" and auth == "Bearer " + host.keys["publisher"]:
-            source = "sim-" + self.headers["Idempotency-Key"]
-            host.posts.append((time.time(), body))
-            self.reply({"published": True, "receipt_id": host.bad_receipt or source})
-            return
+        if self.path == "/sim/publish":
+            key = self.headers.get("Idempotency-Key")
+            host.publish_calls.append(key)
+            if auth != "Bearer " + host.keys["publisher"]:
+                return self.send_error(403)
+            if host.bad_receipt:
+                return self.reply({"published": True, "receipt_id": host.bad_receipt})
+            status, result = self.publisher.publish(key, body)
+            if status != 200:
+                return self.send_error(status)
+            return self.reply(result)
         # Only a buyer's explicit mock checkout triggers payment. The vendor
         # obtains the source from the link, never from buyer-supplied JSON.
         prefix, _, source = self.path.rpartition("/")
-        if auth or source not in host.receipts:
+        if auth or self.publisher.lookup(source) is None:
             self.send_error(403)
             return
         if not isinstance(body, dict) or set(body) != {"intent"} or not isinstance(body["intent"], str):
             return self.send_error(400)
-        result = host.merchant.confirm(source, prefix, body["intent"])
-        if result is None:
+        response = self.merchant.confirm(source, prefix, body["intent"])
+        if response is None:
             return self.send_error(403)
-        events, response = result
-        host.emit(events)
         if not form:
             return self.reply(response)
         if prefix == "/question":
@@ -182,13 +143,16 @@ class PublisherAndMerchant(BaseHTTPRequestHandler):
 
 
 class Automatic(unittest.TestCase):
-    stop = smoke.Smoke.stop
     wait_for = smoke.Smoke.wait_for
+
+    @property
+    def posts(self):
+        return self.publisher.posts()
 
     def setUp(self):
         self.keys = {k: secrets.token_hex(32) for k in ("owner", "publisher", "vendor")}
-        self.posts, self.receipts, self.actions = [], set(), []
-        self.merchant = Merchant()
+        self.publish_calls, self.actions = [], []
+        self.merchant = None
         self.bad_receipt = None
         mock = self.mock = ThreadingHTTPServer((smoke.HOST, 0), PublisherAndMerchant)
         mock.host = self
@@ -213,7 +177,13 @@ class Automatic(unittest.TestCase):
                    QCO_PUBLISH_TOKEN=self.keys["publisher"])
         return env
 
+    def stop(self):
+        if self.merchant:
+            self.merchant.stop()
+        smoke.Smoke.stop(self)
+
     def start(self):
+        self.publisher = Publisher(self.data.with_name(self.data.name + "-publisher.sqlite"))
         with self.log.open("wb") as log:
             self.process = subprocess.Popen([smoke.BINARY], cwd=smoke.ROOT, env=self.config(),
                                             stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -227,6 +197,9 @@ class Automatic(unittest.TestCase):
                 state = self.api("/state")
                 self.assertTrue(state["referral_simulation"])
                 self.target = state["publish_target"]
+                path = self.data.with_name(self.data.name + "-merchant.sqlite")
+                self.merchant = Merchant(path, self.emit, self.merchant and self.merchant.clock)
+                self.merchant.start()
                 return
             time.sleep(0.04)
         self.fail("Demo host did not listen on loopback")
@@ -252,7 +225,10 @@ class Automatic(unittest.TestCase):
         if as_of is None:
             as_of = max(e["at"] for e in events)
         payload = dict(simulation=True, as_of=as_of, events=events)
-        self.assertEqual(self.api(EVENTS, payload, user="vendor"), {"accepted": True})
+        receipt = self.api(EVENTS, payload, user="vendor")
+        self.assertEqual(receipt, {"accepted": True})
+        self.assertIs(receipt["accepted"], True)
+        return receipt
 
     def push(self, *events, as_of=None):
         self.emit(events, as_of)
@@ -283,7 +259,7 @@ class Automatic(unittest.TestCase):
         self.assertTrue(post["draft"]["body"].startswith("广告"))
         self.assertIn("佣金", post["draft"]["body"])
         self.assertIn(goal["product"], post["draft"]["body"])
-        self.receipts.add(source)
+        self.assertEqual(self.publisher.lookup(source), post)
         return source, job["updated_at"]
 
     def visit(self, path, data=None, *, status=200):
@@ -681,6 +657,11 @@ class Automatic(unittest.TestCase):
         state = self.wait_for(lambda s: any(j["status"] == "unknown" for j in s["jobs"]))
         job = next(j for j in state["jobs"] if j["status"] == "unknown")
         source = "sim-" + job["id"]
+        self.visit("/post/" + source, status=404)
+        self.visit("/checkout/" + source, status=404)
+        self.visit("/post/" + self.bad_receipt, status=404)
+        self.assertEqual(self.publish_calls, [job["id"]])
+        self.assertFalse(self.posts)
         self.api("/jobs/"+job["id"]+"/resolve", {"receipt": source}, status=400)
         row, = self.push(*sale(source, job["updated_at"], "uncertain"))["orders"]
         self.assertEqual((row["status"], row["estimated_cents"]), ("unverified", 0))
@@ -690,6 +671,7 @@ class Automatic(unittest.TestCase):
         end = int(time.time())+3
         self.api("/goals", self.plan(publish_until=end))
         self.wait_for(lambda s: s["goals"][0].get("publish_expired"))
+        self.assertFalse(self.publish_calls)
         self.assertFalse(self.posts)
         self.api("/pause", {"paused": False})
         for field in ["publish_until", "publish_platforms"]:
@@ -697,6 +679,7 @@ class Automatic(unittest.TestCase):
             del plan[field]
             self.api("/goals", plan)
         self.wait_for(lambda s: sum(j["status"] == "ready" for j in s["jobs"]) == 3)
+        self.assertFalse(self.publish_calls)
         self.assertFalse(self.posts)
 
 

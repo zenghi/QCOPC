@@ -1,0 +1,61 @@
+"""Loopback-only publishing fixture. The committed post is also its receipt."""
+from contextlib import closing
+import json
+import re
+import sqlite3
+import time
+
+
+class Publisher:
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS posts(
+                job TEXT PRIMARY KEY, posted REAL NOT NULL,
+                payload TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE)""")
+
+    @staticmethod
+    def valid(key, post):
+        if not key or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key):
+            return False
+        if not isinstance(post, dict) or set(post) != {
+                "job_id", "platform", "simulation", "source", "checkout_path", "draft", "product"}:
+            return False
+        draft = post["draft"]
+        source = "sim-" + key
+        return (post["simulation"] is True and post["platform"] == "模拟博客"
+                and post["job_id"] == key and post["source"] == source
+                and post["checkout_path"] == "/checkout/" + source
+                and isinstance(post["product"], str) and post["product"]
+                and isinstance(draft, dict) and set(draft) == {"title", "kind", "body", "asset"}
+                and all(isinstance(x, str) for x in draft.values())
+                and draft["body"].startswith("广告") and "佣金" in draft["body"]
+                and post["product"] in draft["body"])
+
+    def publish(self, key, post):
+        if not self.valid(key, post):
+            return 400, None
+        payload = json.dumps(post, sort_keys=True)
+        # SQLite serializes competing inserts. Commit before acknowledging
+        # even the first request, and never overwrite the original draft.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO posts VALUES(?,?,?,?) ON CONFLICT(job) DO NOTHING",
+                       (key, time.time(), payload, post["source"]))
+            original, receipt = db.execute("SELECT payload, receipt FROM posts WHERE job=?", (key,)).fetchone()
+            if original != payload or receipt != post["source"]:
+                return 409, None
+        return 200, {"published": True, "receipt_id": receipt}
+
+    def lookup(self, source):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT job,payload FROM posts WHERE receipt=?", (source,)).fetchone()
+        if row:
+            post = json.loads(row[1])
+            if self.valid(row[0], post) and post["source"] == source:
+                return post
+        return None
+
+    def posts(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return [(at, json.loads(body)) for at, body in db.execute(
+                "SELECT posted,payload FROM posts ORDER BY rowid")]

@@ -571,12 +571,39 @@ pub(crate) struct PreparedPost<'a> {
 impl PreparedPost<'_> {
     pub(crate) async fn send(self) -> Result<String, String> {
         let response = self.request.send().await.map_err(|_| UNKNOWN)?;
+        Self::receipt(self.bridges, response).await
+    }
+
+    // Only the isolated simulator durably binds one body and receipt to each
+    // key. Never replay a real publication or retry a rejection/bad receipt.
+    pub(crate) async fn send_simulation(
+        self,
+        permitted: impl FnOnce() -> bool,
+    ) -> Result<String, String> {
+        if !self.bridges.is_local_rehearsal() {
+            return Err("模拟发布桥未隔离，未发送".into());
+        }
+        let replay = self.request.try_clone();
+        let response = match self.request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                let replay = replay.ok_or(UNKNOWN)?;
+                if !permitted() {
+                    return Err(UNKNOWN.into());
+                }
+                replay.send().await.map_err(|_| UNKNOWN)?
+            }
+        };
+        Self::receipt(self.bridges, response).await
+    }
+
+    async fn receipt(bridges: &Connectors, response: Response) -> Result<String, String> {
         if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
             return Err(UNKNOWN.into());
         }
         let reply: PublishReceipt = read_json(response).await.ok_or(UNKNOWN)?;
         match (reply.published, reply.receipt_id) {
-            (true, Some(id)) if valid_id(&id) && !self.bridges.contains_secret(&id) => Ok(id),
+            (true, Some(id)) if valid_id(&id) && !bridges.contains_secret(&id) => Ok(id),
             (false, None) => Err(DECLINED.into()),
             _ => Err(UNKNOWN.into()),
         }
