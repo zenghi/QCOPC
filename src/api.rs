@@ -109,6 +109,7 @@ pub fn routes(state: Engine, tokens: Tokens) -> Router {
     Router::new()
         .merge(crate::erp::routes())
         .merge(crate::inbox::routes())
+        .merge(crate::referrals::routes())
         .route(
             "/inbox.js",
             get(async || {

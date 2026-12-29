@@ -23,7 +23,9 @@ function erpPage(){
     ${kpi('items','可用库存',items.reduce((n,i)=>n+i.available,0),'件')}
     ${kpi('orders','待齐料',waiting,'单',waiting?'erp-warn':'')}
     ${kpi('orders','待发货',ready,'单',ready?'erp-good':'')}
-    ${kpi('purchases','在途采购',shipping,'单')}</div>`;
+    ${kpi('purchases','在途采购',shipping,'单')}</div>
+    <div class="toolbar erp-rehearsal">${erpButton('referrals','转介对账演练','','subbtn','wallet')}
+      <span class="sub">仅模拟，不计入库存或收入</span></div>`;
   const tabs=[['items','库存'],['orders','销售单'],['purchases','采购单'],['movements','流水']];
   const nav=`<div class="erp-tabs" role="group" aria-label="仓储视图">${tabs.map(([tab,label])=>
     `<button type="button" data-erp="tab" data-code="${tab}" aria-pressed="${tab===erpTab}">${label}</button>`).join('')}</div>`;
@@ -114,6 +116,7 @@ document.addEventListener('click',event=>{
   const el=event.target.closest('[data-erp]');
   if(!el||changing||!snapshot?.erp)return;
   const {erp:action,code}=el.dataset;
+  if(action==='referrals'){openReferrals();return}
   const {items,purchases,orders}=snapshot.erp;
   const item=items.find(i=>i.sku===code);
   const po=purchases.find(p=>p.id===code);
@@ -188,3 +191,142 @@ document.addEventListener('submit',event=>{
   erpTab=f.dataset.tab;
   act('erp/'+path,data,f.dataset.success);
 });
+
+// Stable business IDs and times let the owner replay the example safely.
+function referralExample(){
+  const day=n=>1700000000+n*86400;
+  const order={type:'order',at:day(3),amount_cents:36000,rate_bps:3000,eligible:true};
+  return {simulation:true,as_of:day(40),events:[
+    {type:'inquiry',at:day(0),lead:'sim-L1',source:'sim-A',qualified:true,follow_up:day(1)},
+    {type:'inquiry',at:day(0),lead:'sim-L2',source:'sim-B',qualified:true,follow_up:day(1)},
+    {type:'answer',at:day(0)+3600,lead:'sim-L1',follow_up:day(4)},
+    {type:'answer',at:day(2),lead:'sim-L2',follow_up:day(4)},
+    {...order,order:'sim-O1',lead:'sim-L1',source:'sim-A'},
+    {...order,order:'sim-O2',lead:'sim-L2',source:'sim-B'},
+    {...order,order:'sim-O3'},
+    {type:'refund',at:day(23),order:'sim-O2',proof:'sim-refund',refund_cents:36000},
+    {type:'ticket',at:day(23)+3600,ticket:'sim-T1',order:'sim-O2',follow_up:day(24)},
+    {type:'accept',at:day(23)+7200,ticket:'sim-T1',follow_up:day(26)},
+    {type:'follow_up',at:day(25),ticket:'sim-T1',proof:'sim-visit'},
+    {type:'review',at:day(34),order:'sim-O1',statement:'sim-statement',approved_cents:10800},
+    {type:'payment',at:day(36),order:'sim-O1',receipt:'sim-receipt',paid_cents:10800,cost_cents:800,tax_cents:0}
+  ]};
+}
+
+function referralSummary({as_of,leads,orders,tickets,reminders,totals}){
+  if(!as_of)return empty('暂无演练记录。合并样例可查看到账、退款和来源待核三种情况。');
+  const states={unverified:['来源待核','amber'],excluded:['不计佣','quiet'],estimated:['待审核','blue'],
+    approved:['已核销','blue'],paid:['已到账','mint'],refunded:['已全额退款','quiet']};
+  const date=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
+  const funds=o=>{
+    const values=[['预计',o.estimated_cents],['已审核',o.approved_cents],['已到账',o.paid_cents],['净佣金',o.net_cents]];
+    const wide=values.some(([,n])=>money(n).length>10);
+    return `<div class="ref-funds${wide?' ref-wide':''}">${values.map(([label,n])=>`<div>${label}<b>${money(n)}</b></div>`).join('')}</div>`;
+  };
+  const decision=l=>{
+    if(!l.answered_at)return '';
+    if(!l.decision_at)return `<p class="erp-warn">等待客户回应 · 执行端负责 · 复查 ${date(l.decision_due_at)}</p>`;
+    return l.declined_proof?`<p>已确认未成交 · ${date(l.decision_at)} · 凭证 ${esc(l.declined_proof)}</p>`:
+      `<p>已关联厂商订单 · ${date(l.decision_at)}</p>`;
+  };
+  const row=(name,status,body)=>`<article><div class="toolbar"><b>${esc(name)}</b>${status}</div>${body}</article>`;
+  const pending=reminders.filter(r=>!r.resolved);
+  return `<p>模拟时间 ${date(as_of)} · 各阶段金额不可相加</p>${funds(totals)}
+    <h3>内部提醒 · 待跟进 ${pending.length} · 已处理 ${reminders.length-pending.length}</h3>
+    ${pending.map(r=>`<p class="erp-warn">${esc(r.id)} · 应于 ${date(r.due_at)} 跟进</p>`).join('')}
+    <h3>厂商订单 · ${orders.length} 笔</h3>
+    ${orders.map(o=>row(o.order,stamp(...states[o.status]),`
+      <p>来源 ${esc(o.source||'待核')} · 咨询 ${esc(o.lead||'未关联')} · ${date(o.at)}</p>
+      <p>订单 ${money(o.amount_cents)} · 比例 ${fmt(o.rate_bps/100)}%</p>${funds(o)}
+      ${o.statement?`<p>核销单 ${esc(o.statement)} · ${date(o.reviewed_at)}</p>`:''}
+      ${o.receipt?`<p>到账凭证 ${esc(o.receipt)} · ${date(o.paid_at)}</p>
+        <p>成本 ${money(o.cost_cents)} · 税费 ${money(o.tax_cents)}</p>`:''}
+      ${o.refunded_at?`<p>退款凭证 ${esc(o.proof)} · ${date(o.refunded_at)}</p>`:''}`)).join('')}
+    <h3>匿名咨询 · ${leads.filter(l=>l.qualified).length} / ${leads.length} 有效</h3>
+    ${leads.map(l=>row(l.lead+' · '+l.source,stamp(l.qualified?'有效':'未达条件',l.qualified?'blue':'quiet'),`
+      <p>咨询 ${date(l.at)} · 首次复查 ${date(l.follow_up)}</p>
+      <p>${l.answered_at?(l.answered_at>=l.follow_up?'逾期答复 ':'已答复 ')+date(l.answered_at):'待答复 · 执行端负责'}</p>${decision(l)}`)).join('')}
+    <h3>售后工单 · ${tickets.length} 单</h3>
+    ${tickets.map(t=>row(t.ticket+' · '+t.order,t.closed_at?stamp('已回访','mint'):t.accepted_at?stamp('厂商已接手','blue'):stamp('执行端负责','amber'),`
+      <p>${t.accepted_at?'厂商确认 '+date(t.accepted_at):'等待厂商确认接手'} · 复查 ${date(t.follow_up)}</p>
+      ${t.closed_at?`<p>回访凭证 ${esc(t.proof)} · ${date(t.closed_at)}</p>`:''}`)).join('')}`;
+}
+
+// Keep free text out of the upload. The host still enforces the full event
+// schema, chronology, proof uniqueness and settlement rules.
+function anonymousStatement(data){
+  if(data?.simulation!==true||!Number.isSafeInteger(data.as_of)||!Array.isArray(data.events)||
+     Object.keys(data).length!==3||data.events.length>100)return false;
+  const types=new Set(['inquiry','answer','decline','order','review','payment','refund','ticket','accept','follow_up']);
+  const ids=new Set(['lead','source','order','statement','receipt','proof','ticket']);
+  const numbers=new Set(['at','follow_up','amount_cents','rate_bps','approved_cents','paid_cents','cost_cents','tax_cents','refund_cents']);
+  return data.events.every(e=>types.has(e?.type)&&Object.entries(e).every(([key,value])=>{
+    if(key==='type')return true;
+    if(key==='qualified'||key==='eligible')return typeof value==='boolean';
+    if(numbers.has(key))return Number.isSafeInteger(value);
+    if(e.type==='order'&&(key==='lead'||key==='source')&&value===null)return true;
+    return ids.has(key)&&typeof value==='string'&&/^sim-[a-zA-Z0-9_-]{1,36}$/.test(value);
+  }));
+}
+
+// This isolated dialog never hydrates the regular inventory or sales snapshot.
+function openReferrals(){
+  openSheet('转介对账演练',`<div id="referrals">
+    <p>仅合并匿名模拟记录，不影响库存和真实收入。重复合并相同记录不会重复计佣。</p>
+    <div class="toolbar">
+      <button type="button" class="btn primary" data-example>合并模拟样例</button>
+      <button type="button" class="subbtn" data-download>下载样例 JSON ${icon('download',16)}</button>
+    </div>
+    <details><summary>导入模拟对账单</summary>
+      <p>请按样例填写。仅限 sim- 开头的匿名编号，最多 100 条、64 KiB。禁止填写真实订单、私信或个人信息。</p>
+      <label class="field">JSON 文件<input type="file" accept=".json,application/json"></label>
+      <button type="button" class="btn block" data-merge>合并文件</button>
+    </details>
+    <div role="status" class="sub"></div>
+    <div data-report></div>
+  </div>`,true);
+  const view=sheet.querySelector('#referrals'), status=view.querySelector('[role=status]');
+  const active=()=>sheet.open&&view.isConnected&&!authNeeded;
+  sheet.addEventListener('close',()=>view.replaceChildren(),{once:true});
+  async function load(mode){
+    if(!active())return;
+    const controls=view.querySelectorAll('button,input');
+    controls.forEach(el=>el.disabled=true);
+    sheet.querySelector('.error').textContent='';
+    status.textContent=mode?'正在合并模拟记录…':'正在读取演练记录…';
+    try{
+      let body;
+      if(mode==='file'){
+        const file=view.querySelector('input').files[0];
+        if(!file||file.size>65536)throw Error('请选择不超过 64 KiB 的模拟 JSON 文件。');
+        body=JSON.parse(await file.text());
+        if(!anonymousStatement(body))throw Error('仅支持模拟对账单，请核对匿名编号、字段和条数。');
+      }else if(mode==='example')body=referralExample();
+      if(!active())return;
+      const result=await request(body?'referrals/import':'referrals',body);
+      if(!active())return;
+      view.querySelector('[data-report]').innerHTML=referralSummary(result);
+      status.textContent=body?'模拟对账单已合并。':'';
+      if(body){
+        view.querySelector('details').open=false;
+        view.querySelector('input').value='';
+      }
+    }catch(err){
+      status.textContent='';
+      if(active())warn(err instanceof SyntaxError?'JSON 格式有误，请核对样例。':err.message);
+    }finally{
+      controls.forEach(el=>el.disabled=false);
+    }
+  }
+  view.querySelector('[data-example]').onclick=()=>load('example');
+  view.querySelector('[data-merge]').onclick=()=>load('file');
+  view.querySelector('[data-download]').onclick=()=>{
+    const blob=new Blob([JSON.stringify(referralExample(),null,2)],{type:'application/json'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='QCOPC-referrals-example.json';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+  };
+  load();
+}

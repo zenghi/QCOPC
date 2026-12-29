@@ -161,6 +161,7 @@ class HubTest(unittest.TestCase):
         self.assertFalse(self.call("alpha", "/api/subscription")["active"])
         self.call("alpha", status=402)
         self.call("alpha", "/api/goals", smoke.plan(), status=402)
+        self.call("alpha", "/api/referrals", status=402)
         now = int(time.time())
         for name in self.owner:
             self.assertEqual(self.signed(self.event(name, now))["action"], "applied")
@@ -186,6 +187,20 @@ class HubTest(unittest.TestCase):
         self.assertNotIn("tenant-only-erp", json.dumps(state_b))
         self.assertIn("private alpha", json.dumps(state_a))
         self.assertNotIn("private alpha", json.dumps(state_b))
+        # Identical demo IDs on different hosts must not deduplicate or leak
+        # across tenants, even when a forwarded host is supplied.
+        for name in self.owner:
+            payload = {"simulation": True, "as_of": 20, "events": [
+                {"type": "inquiry", "lead": "sim-same", "source": "sim-" + name,
+                 "qualified": True, "at": 10, "follow_up": 15}
+            ]}
+            self.call(name, "/api/referrals/import", payload,
+                      headers={"X-Forwarded-Host": "beta.example.test"})
+        for name in self.owner:
+            lead, = self.call(name, "/api/referrals")["leads"]
+            self.assertEqual(lead["source"], "sim-" + name)
+        self.call("alpha", "/api/referrals", token=self.owner["beta"], status=401)
+        self.call("beta", "/api/referrals/import", payload, token=self.owner["alpha"], status=401)
         # Deliberately point tenant A at a real backend missing its owner token.
         self.stop(self.proc)
         _, insecure = self.launch(smoke.BINARY, QCO_BIND=HOST + ":0",

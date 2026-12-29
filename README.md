@@ -11,7 +11,8 @@
 1. 从 [GitHub Actions](https://github.com/zenghi/QCOPC/actions/workflows/ci.yml) 选择成功的工作流，下载适合本机的运行包，先后解开 GitHub 外层 ZIP 和平台压缩包。Windows 双击 `Start-QCOPC.cmd` 或运行 `qcopc.exe`。Linux 和 Apple Silicon Mac 在解压目录执行 `./qcopc`。保留程序窗口。主程序包含网页和 SQLite，首次体验无需模型、平台账户或 Node.js。
 2. 打开 [本机工作台](http://127.0.0.1:3000)，点 **体验示例**。系统为一款耳机执行库存核对、报价测算和 7 个渠道的文案任务。示例使用本机模板，不会向外发布。
 3. 在 **销售与履约** 查看建议报价。成本 420 元，毛利底线 25%，客户出价 520 元，建议单价至少 560 元。库存 860 件扣除预留 200 件，能满足 500 件的询价。确认成交后可登记 28 万元订单。
-4. 从 **宣发与获客** 导出内容，在 **通用委派** 生成经营日报。点 **新建目标** 开始实际工作。配置手机之前请先设置独立身份验证和私有 HTTPS 入口。
+4. 从 **宣发与获客** 导出内容，在 **通用委派** 生成经营日报。日报按首页待处理清单列出异常及编号，含制作受阻和等候节点。配置手机之前请先设置独立身份验证和私有 HTTPS 入口。
+5. 打开 **工厂与仓储 → [转介对账演练](docs/erp.md#转介对账演练) → 合并模拟样例**，查看匿名咨询、厂商订单、佣金、退款和售后复查。演练只处理模拟数据，不计入经营收入。
 
 ### 让 Agent 自动分工
 
@@ -69,7 +70,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo build --locked --bins
-for t in smoke workers bridge assignments fleet pairing node_auto erp capacity shopify hub update social inbox
+for t in smoke workers bridge assignments fleet pairing node_auto erp referrals capacity shopify hub update social inbox
 do
   python3 -B tests/$t.py || exit 1
 done
@@ -78,6 +79,7 @@ done
 python3 -B tests/browser.py
 python3 -B tests/emergency_browser.py
 python3 -B tests/fleet_browser.py
+python3 -B tests/referrals_browser.py
 python3 -B tests/studio.py
 QCO_TEST_MEDIA=1 python3 -B tests/fleet.py
 python3 -B tests/campaign.py

@@ -8,4 +8,5 @@ pub mod engine;
 pub mod erp;
 pub mod fleet;
 pub mod inbox;
+mod referrals;
 pub mod store;

@@ -99,7 +99,8 @@ fn owner_route(method: &Method, path: &str) -> bool {
     }
     let parts = path[5..].split('/').collect::<Vec<_>>();
     match parts.as_slice() {
-        ["state"] | ["inbox"] => is_get,
+        ["state"] | ["inbox"] | ["referrals"] => is_get,
+        ["referrals", "import"] => is_post,
         ["inbox", "sync"] => is_post,
         ["inbox", "page", page] => {
             is_get && page.len() <= 5 && page.bytes().all(|b| b.is_ascii_digit())
@@ -469,6 +470,7 @@ mod tests {
         }
         for path in [
             "/api/erp/orders",
+            "/api/referrals/import",
             "/api/fleet/nodes/%E7%94%B2.01",
             "/api/goals",
         ] {
@@ -478,5 +480,7 @@ mod tests {
             &Method::GET,
             "/api/fleet/assets/e4998205-c252-4a9d-b4e8-a311f1153cb6"
         ));
+        assert!(owner_route(&Method::GET, "/api/referrals"));
+        assert!(!owner_route(&Method::GET, "/api/referrals/import"));
     }
 }

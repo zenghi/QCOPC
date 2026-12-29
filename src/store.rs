@@ -98,7 +98,8 @@ impl Store {
     }
     fn new(conn: Connection, lock: Option<File>) -> Result<Self> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS referral_demo(id INTEGER PRIMARY KEY CHECK (id=1), journal TEXT NOT NULL);")?;
         let text = conn
             .query_row("SELECT state FROM ledger WHERE id=1", [], |r| {
                 r.get::<_, String>(0)
@@ -115,6 +116,33 @@ impl Store {
     }
     pub fn read<R>(&self, f: impl FnOnce(&Ledger) -> R) -> R {
         f(&self.inner.lock().expect("ledger lock poisoned").1)
+    }
+    // Simulation data never enters Ledger, its snapshots, real orders or worker
+    // payloads. Serialize read/validate/write under the existing single writer.
+    pub(crate) fn referral_demo<R>(
+        &self,
+        project: impl FnOnce(Option<&str>) -> Validation<(R, Option<String>)>,
+    ) -> Validation<R> {
+        let guard = self.inner.lock().expect("ledger lock poisoned");
+        let saved: Option<String> = guard
+            .0
+            .query_row("SELECT journal FROM referral_demo WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|_| "模拟记录读取失败")?;
+        let (result, changed) = project(saved.as_deref())?;
+        if let Some(journal) = changed {
+            guard
+                .0
+                .execute(
+                    "INSERT INTO referral_demo VALUES(1, ?1)
+                ON CONFLICT(id) DO UPDATE SET journal=excluded.journal",
+                    [journal],
+                )
+                .map_err(|_| WRITE_FAILED)?;
+        }
+        Ok(result)
     }
     pub fn change<R>(&self, f: impl FnOnce(&mut Ledger) -> Validation<R>) -> Validation<R> {
         self.change_with_limit(ADMISSION_LIMIT, f)
