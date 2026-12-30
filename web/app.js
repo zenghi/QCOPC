@@ -50,8 +50,32 @@ const statuses = {
   blocked:['待处理','amber'], unknown:['待核实回执','amber']
 };
 const stamp = (text, tone='quiet') => `<span class="stamp ${tone}">${esc(text)}</span>`;
-const statusTag = j => stamp(...(statuses[j.status] || ['未知','quiet']));
-const alertJob = j => ['blocked','unknown'].includes(j.status);
+// The host grants read-only recovery via receipt_check.status. Never
+// suppress a normal channel, an expired wait or a contradictory grant.
+const hostTime=Symbol('hostTime');
+let automaticChecks=new Set();
+function scheduledChecks(state){
+  const ids=new Set(), channel='模拟博客';
+  if(state.referral_simulation!==true||state.paused!==false||!state.publish_target||
+    !Array.isArray(state.publishable)||!state.publishable.includes(channel))return ids;
+  const now=Math.floor((Number.isFinite(state[hostTime])?state[hostTime]:Date.now())/1000);
+  const deadlines=new Map();
+  for(const g of state.goals){
+    if(g.auto_publish===true&&g.paused===false&&!g.publish_expired&&g.publish_target===state.publish_target&&
+      Array.isArray(g.publish_platforms)&&g.publish_platforms.includes(channel)&&Number.isSafeInteger(g.publish_until))deadlines.set(g.id,g.publish_until);
+  }
+  for(const j of state.jobs){
+    const c=j.receipt_check;
+    if(j.status!=='unknown'||j.kind!=='content'||j.platform!==channel||j.receipt!==''||
+      c?.status!=='pending'||!['lookup','throttled'].includes(c.phase))continue;
+    if(Number.isSafeInteger(c.attempts)&&Number.isSafeInteger(c.limit)&&c.attempts>=0&&c.attempts<c.limit&&
+      Number.isSafeInteger(c.retry_at)&&now<c.retry_at&&c.retry_at<deadlines.get(j.goal_id))ids.add(j.id);
+  }
+  return ids;
+}
+const checkingReceipt = j => !offline&&j.status==='unknown'&&automaticChecks.has(j.id);
+const statusTag = j => checkingReceipt(j)?stamp('自动核对中','blue'):stamp(...(statuses[j.status] || ['未知','quiet']));
+const alertJob = j => j.status==='blocked'||(j.status==='unknown'&&!checkingReceipt(j));
 const finished = j => ['ready','done','published'].includes(j.status);
 // Older automatic goals granted all their channels at creation.
 const liveChannels = g => g.auto_publish ? g.publish_platforms??g.platforms : [];
@@ -109,7 +133,7 @@ function warn(msg){
   error.scrollIntoView({block:'nearest'});
 }
 function forget(){
-  token='';snapshot=null;lastVersion='';selected='';requestEpoch++;
+  token='';snapshot=null;automaticChecks.clear();lastVersion='';selected='';requestEpoch++;
   try{sessionStorage.removeItem('qcopcToken')}catch{}
   if(sheet.open)sheet.close();
   sheet.replaceChildren();
@@ -138,7 +162,7 @@ async function request(endpoint, data) {
     const json=await res.json();
     if(session!==token)throw Error('登录身份已变更');
     if([402,507].includes(res.status)&&endpoint!=='emergency-pause'){
-      requestEpoch++;authNeeded=true;snapshot=null;lastVersion='';
+      requestEpoch++;authNeeded=true;snapshot=null;automaticChecks.clear();lastVersion='';
       if(sheet.open)sheet.close();
       sheet.replaceChildren();
       app.innerHTML=`<div class="connect"><div class="brand">${logo}</div><h2>工作台访问受限</h2><p>${esc(json.error)}</p>
@@ -148,6 +172,9 @@ async function request(endpoint, data) {
       throw Error('访问受限');
     }
     if(!res.ok)throw Error(json.error||'操作失败，请稍后重试。');
+    // Use the host clock for receipt deadlines without making the whole
+    // snapshot look changed on every poll.
+    if(json?.referral_simulation===true)json[hostTime]=Date.parse(res.headers.get('Date'));
     return json;
   }catch(e){
     if(e.name==='AbortError'||e instanceof TypeError)throw Error('无法连接服务器，请检查网络。');
@@ -156,7 +183,10 @@ async function request(endpoint, data) {
 }
 function accept(data, force=false){
   const version=JSON.stringify(data);
-  const changed=force||version!==lastVersion||offline||authNeeded;
+  // Even identical JSON can cross a retry boundary between two polls.
+  const checks=scheduledChecks(data);
+  const changed=force||version!==lastVersion||offline||authNeeded||checks.size!==automaticChecks.size;
+  automaticChecks=checks;
   snapshot=data;snapshot.assignments??=[];lastVersion=version;authNeeded=offline=false;
   if(!getGoal())selected=data.goals[0]?.id||'';
   if(changed){
@@ -205,6 +235,16 @@ async function act(endpoint,data,message,created=false){
 const navLink=(key,short=false)=>`<a href="#${key}" class="navitem ${page===key?'active':''}" ${page===key?'aria-current="page"':''}>${icon(key,22)}<span>${short?({home:'经营',agent:'调度',sales:'销售',media:'宣发'})[key]:pages[key]}</span></a>`;
 function render(){
   if(!snapshot)return;
+  const alerts=sheet.open&&sheet.querySelector('[data-alert-list]');
+  if(alerts){
+    const rows=alertRows();
+    if(alerts.innerHTML!==rows){
+      const focused=alerts.contains(document.activeElement)&&document.activeElement.dataset;
+      alerts.innerHTML=rows;
+      if(focused)[...alerts.querySelectorAll('[data-action]')].find(el=>
+        el.dataset.action===focused.action&&el.dataset.id===focused.id)?.focus({preventScroll:true});
+    }
+  }
   const goal=getGoal(), jobs=getJobs(), events=snapshot.events.filter(e=>e.goal_id===selected||!e.goal_id);
   const counts={done:jobs.filter(finished).length, pending:jobs.filter(alertJob).length, active:jobs.filter(j=>!finished(j)&&!alertJob(j)).length};
   const overview=page==='home'&&snapshot.goals.length>1;
@@ -274,6 +314,14 @@ function pendingItems(){
   const work=snapshot.assignments.filter(a=>a.stage==='blocked');
   const production=snapshot.fleet.tasks.filter(fleetException);
   return {jobs,work,production,total:jobs.length+work.length+production.length};
+}
+function alertRows(){
+  const names=new Map(snapshot.goals.map(g=>[g.id,g.title]));
+  const {jobs,work,production,total}=pendingItems();
+  if(!total)return empty('目前没有待处理事项。');
+  const activities=jobs.length?jobRows(jobs.map(j=>({...j,goalTitle:names.get(j.goal_id)}))):'';
+  const assignments=work.length?'<h3 class="work-heading">通用委派</h3>'+workRows(work):'';
+  return activities+assignments+productionRows(production);
 }
 function home(g,jobs,events){
   const all=snapshot.goals, overview=all.length>1;
@@ -895,14 +943,7 @@ document.addEventListener('click',event=>{
     case 'filter':jobFilter=id;render();break;
     case 'goals':openSheet('全部经营目标',goalRows(),true);break;
     case 'switch':selected=id;jobFilter='all';go('agent');break;
-    case 'alerts':{
-      const names=new Map(snapshot.goals.map(g=>[g.id,g.title]));
-      const {jobs:pending,work,production}=pendingItems();
-      const jobs=pending.map(j=>({...j,goalTitle:names.get(j.goal_id)}));
-      const activities=jobs.length?jobRows(jobs):'';
-      const assignments=work.length?'<h3 class="work-heading">通用委派</h3>'+workRows(work):'';
-      openSheet('全部待处理任务',activities+assignments+productionRows(production),true);break;
-    }
+    case 'alerts':openSheet('全部待处理任务','<div data-alert-list>'+alertRows()+'</div>',true);break;
     case 'job':jobSheet(id);break;
     case 'stock':editStock(id);break;
     case 'copy':copyDraft(el);break;

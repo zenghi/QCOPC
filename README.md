@@ -85,6 +85,7 @@ python3 -B tests/referrals_browser.py
 python3 -B tests/auto_referrals_browser.py
 python3 -B tests/publisher_recovery.py
 python3 -B tests/receipt_browser.py
+python3 -B tests/receipt_alerts.py
 python3 -B tests/receipt_review_browser.py
 python3 -B tests/withdrawals_browser.py
 python3 -B tests/studio.py

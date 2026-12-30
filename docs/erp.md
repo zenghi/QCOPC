@@ -44,6 +44,7 @@ python3 -B tests/withdrawals.py
 python3 -B tests/auto_referrals_browser.py
 python3 -B tests/publisher_recovery.py
 python3 -B tests/receipt_browser.py
+python3 -B tests/receipt_alerts.py
 python3 -B tests/receipt_review_browser.py
 python3 -B tests/withdrawals_browser.py
 ```
@@ -91,6 +92,8 @@ python3 -B tests/withdrawals_browser.py
 
 打开任务详情，手机和桌面会显示查询次数、下次核对时间、暂停或停止原因。核实后显示原始发布时间，任务更新时间保留实际核对时间。模拟任务不能手工登记回执。普通主机沿用原有核实流程。
 
+在首页、Agent 调度、异常列表及经营日报中，只有隔离演练里仍获授权、有剩余查询次数、下次查询时间尚未到且早于授权截止的模拟博客任务算作**推进中**。限流等待仍可在任务详情查看。复查时间已到而进度未更新、证据不全或冲突、权限变化、断线及次数耗尽都保留为待处理。普通主机的未知回执始终需要核实。[浏览器回归](../tests/receipt_alerts.py)核对实际下载和已打开的异常列表。
+
 在 **自动转介对账 · 模拟** 中，若读者已经付款、原稿回执仍待核，查看 **发布回执待核 → 定位凭证**。同一稿的直购与咨询后购买合并为一次内部复查。展开的支付凭证在刷新时保持打开。自动复查按主机查询时间显示，不随厂商演练时钟快进。暂停、冲突或停止时由执行端核对原记录，不能靠刷新重新发稿。
 
 仅隔离主机的 `GET /api/referrals/auto` 返回 `receipt_reviews`。须有原发送记录、有效时间范围内一致的来源与订单、全额支付和未复用凭证。若有关联咨询，还需同源、有效且下单前已答复。满足条件才暂缓该咨询的等待回应提醒，保留首次答复和售后复查。原回执核实前不标成交、不计佣。后来出现矛盾则按原期限恢复提醒。旧版已停止的任务若缺少发送时间，保留原提醒，需先人工核对支付，勿直接催单。
@@ -115,6 +118,10 @@ python3 -B tests/withdrawals_browser.py
 ### 联盟转化快照的演练边界
 
 单页样例和多页读取器参照 [Impact Partner API v16 的 Actions](https://integrations.impact.com/partner-api-reference/reference/actions/actions.md) 和 [Action 字段](https://integrations.impact.com/partner-api-reference/reference/actions/models.md)。模拟读取器仅取匿名字段，将 `ReferringDate` 转成事件 `at`，以 `type=partner` 和 `action` 对象记录联盟来源。其他客户字段、原始响应和增量金额不写入账本。
+
+来源归属与购买路径分别核实。仅有只读转化、有效来源与支付证据时，可以归篇计佣，但转化快照不带咨询号，购买路径仍待核。补齐同源且下单前已答复的有效咨询凭证后归为咨询后成交。仅在完整模拟厂商归因记录明确无咨询时归为直购。补证前保留到期提醒，不凭同一时间、同一金额推断咨询，不据此联系买家。
+
+自动对账中订单的 `path` 为 `direct`、`assisted` 或 `pending`。各来源的 `orders` 等于 `direct + assisted + path_pending`。路径待核计入总成交，不能用总单数减直购数推算咨询成交。缺少有效来源或支付的订单仍不计成交。
 
 - `Id` 是转化凭证，`Oid` 对应模拟厂商订单，`SubId1` 必须能匹配发布来源。三者都须用 `sim-` 编号。真实项目能否在链接中使用来源参数须单独确认。
 - 仅接受虚构的 `CampaignId=101`、`ActionTrackerId=1`、`Currency=CNY`。这里的 `Amount` 和 `Payout` 用至多两位小数的字符串，分别核对订单原值和按模拟费率计算的原佣金。固定佣金、跨币种和一般金额变更未实现，不能套用到真实项目。

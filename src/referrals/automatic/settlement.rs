@@ -13,6 +13,8 @@ pub(super) struct Summary {
     pub qualified_leads: usize,
     orders: usize,
     direct: usize,
+    assisted: usize,
+    path_pending: usize,
     #[serde(flatten)]
     money: Money,
 }
@@ -31,10 +33,22 @@ struct Money {
     tax_cents: i64,
     net_cents: i64,
 }
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PurchasePath {
+    Direct,
+    Assisted,
+    Pending,
+}
+
 impl Summary {
-    fn add(&mut self, m: &Money, direct: bool) {
+    fn add(&mut self, m: &Money, path: PurchasePath) {
         self.orders += 1;
-        self.direct += usize::from(direct);
+        match path {
+            PurchasePath::Direct => self.direct += 1,
+            PurchasePath::Assisted => self.assisted += 1,
+            PurchasePath::Pending => self.path_pending += 1,
+        }
         let sum = &mut self.money;
         sum.estimated_cents += m.estimated_cents;
         sum.approved_cents += m.approved_cents;
@@ -416,6 +430,7 @@ impl<'a> Statement<'a> {
             "reviewed_at":self.review.map(|e|e.at),"disbursed_at":self.payout.map(|e|e.at),
             "withdrawal":self.share.map(|s|s.batch),
             "received_at":self.received.map(|e|e.at).or_else(||self.share.map(|s|s.at))});
+        let mut path = PurchasePath::Pending;
         let result = (|| {
             if duplicate || self.conflict {
                 return Err("凭证重复或记录冲突");
@@ -431,12 +446,20 @@ impl<'a> Statement<'a> {
                     l.decision_at = Some(l.decision_at.map_or(paid, |old| old.min(paid)));
                 }
             }
+            // The read-only partner snapshot can identify the article
+            // without carrying any inquiry information. Only the complete
+            // mock checkout attribution can attest to a direct purchase.
+            path = match (self.lead, self.proof) {
+                (Some(_), _) => PurchasePath::Assisted,
+                (None, Some(_)) => PurchasePath::Direct,
+                (None, None) => PurchasePath::Pending,
+            };
             let result = self.evaluate(self.share)?;
             if !matches!(result.0, "placed" | "excluded") {
                 sources
                     .entry(source.clone())
                     .or_default()
-                    .add(&result.1, self.lead.is_none());
+                    .add(&result.1, path);
             }
             Ok(result)
         })();
@@ -450,6 +473,7 @@ impl<'a> Statement<'a> {
         } else {
             0
         });
+        value["path"] = json!(path);
         value["status"] = json!(status);
         value["reason"] = json!(reason);
         if let (Some(row), Value::Object(fields)) = (value.as_object_mut(), json!(m)) {

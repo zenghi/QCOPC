@@ -110,6 +110,44 @@ class Statements(unittest.TestCase):
         for event in self.h.hold.values():
             event.set()
 
+    def test_statement_waits_for_checkout_path_evidence(self):
+        h, src, t = self.h, self.a, self.t
+        # Same article, time and amount. The Actions feed establishes the
+        # source but cannot say which order followed the anonymous inquiry.
+        direct, x, px = sale(src, t, "x")
+        assisted, y, py = sale(src, t, "y", "sim-reader")
+        inquiry = dict(type="inquiry", at=t, source=src, lead="sim-reader", qualified=True, follow_up=t+10)
+        answer = dict(type="answer", at=t+1, lead="sim-reader", follow_up=t+20)
+        batch = statement(h, "sim-paths", [action(k, src, t, State="APPROVED") for k in ("y", "x")])
+        clock = t+35*DAY
+        facts = [inquiry, answer, x, px, y, py, *settlement("sim-x", t), *settlement("sim-y", t)]
+        announce(h, batch, clock, events=facts)
+
+        def check(report, first, second):
+            source, = report["sources"]
+            self.assertEqual(source["orders"], 2)
+            paths = (first, second)
+            for path, field in (("direct", "direct"), ("assisted", "assisted"), ("pending", "path_pending")):
+                self.assertEqual(source[field], paths.count(path), field)
+            self.assertEqual({o["order"]: o["path"] for o in report["orders"]},
+                             {"sim-x": first, "sim-y": second})
+            self.assertEqual((source["estimated_cents"], source["received_cents"], source["net_cents"]),
+                             (21600, 21600, 20000))
+            lead, = report["leads"]
+            self.assertEqual(lead["decision_at"], py["at"] if second == "assisted" else None)
+            due = [(r["id"], r["due_at"]) for r in report["reminders"] if not r["resolved"]]
+            self.assertEqual(due, [] if second == "assisted" else [("sim-reader", t+20)])
+
+        check(wait(h, done=batch["id"]), "pending", "pending")
+        check(h.push(direct), "direct", "pending")
+        final = h.push(assisted)
+        check(final, "direct", "assisted")
+        h.stop()
+        h.start()
+        announce(h, batch, clock, events=[assisted, direct, *facts])
+        self.assertEqual(h.report(), final)
+        self.assertEqual(h.reads, [("sim-paths", 1, 2)])
+
     def test_second_page_restart_overlap_reversal_and_concurrent_payment(self):
         h = self.h
         b, t = h.publish(title="另一来源")

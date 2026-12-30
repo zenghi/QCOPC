@@ -399,7 +399,7 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
     .map(j=>[j.receipt,[j.platform,j.draft?.title].filter(Boolean).join(' · ')]));
   const sourceRow=s=>referralRow(titles.get(s.source)||'匿名来源',stamp(fmt(s.orders)+' 笔成交','blue'),`
     <p class="ref-code">${esc(s.source)}</p>
-    <p>有效咨询 ${fmt(s.qualified_leads)} · 直接成交 ${fmt(s.direct)} · 咨询后成交 ${fmt(s.orders-s.direct)}</p>
+    <p>有效咨询 ${fmt(s.qualified_leads)} · 直接成交 ${fmt(s.direct)} · 咨询后成交 ${fmt(s.assisted??s.orders-s.direct)}${s.path_pending?' · 路径待核 '+fmt(s.path_pending):''}</p>
     ${referralAmounts([['预计',s.estimated_cents],['已到账',s.received_cents],['待扣回',s.outstanding_cents],['净佣金',s.net_cents]])}
     ${adjustments(s)}`);
   const evidenceRows=o=>{
@@ -412,7 +412,8 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
       `<p>${key}凭证 ${esc(id)}${cents?' · '+money(cents):''} · ${referralDate(at)}</p>`).join('');
   };
   const orderRow=o=>{
-    const path=o.lead?'咨询 '+esc(o.lead):o.source&&o.status!=='unverified'?'直接下单':'路径待核';
+    const path=o.path==='direct'?'直接下单':o.path==='assisted'?'咨询 '+esc(o.lead):
+      '路径待核'+(o.lead?' · 咨询 '+esc(o.lead):'');
     const evidence=evidenceRows(o);
     return referralRow(o.order,stamp(...(states[o.status]||states.unverified)),`
       <p>${path} · 来源 <span class="ref-code">${esc(o.source||'待核')}</span></p>

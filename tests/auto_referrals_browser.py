@@ -1,6 +1,7 @@
 """Read-only automatic referral feedback against a loopback publisher and vendor."""
 import secrets
 import shutil
+import time
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -67,7 +68,20 @@ def reader_checkout(host, browser, source, assisted):
         # Re-submit the exact form as on a duplicate tap or lost response.
         replay = page.request.post(page.url, form={"intent": intent})
         assert replay.ok and order in replay.text()
-        assert host.report() == after
+        repeated = host.report()
+        # A background receipt read can fall between the two checkouts.
+        # Only advance its clock if the original deadline passed and the
+        # independent scheduler confirms the new attempt and retry time.
+        for old, new in zip(after["receipt_reviews"], repeated["receipt_reviews"], strict=True):
+            if old == new:
+                continue
+            assert old["status"] == new["status"] == "waiting"
+            assert old["review_at"] <= time.time() and old["review_at"] < new["review_at"]
+            assert old["attempts"] < new["attempts"] <= old["limit"]
+            job = next(j for j in host.api("/state")["jobs"] if j["id"] == old["job_id"])
+            check = job["receipt_check"]
+            assert new == dict(old, attempts=check["attempts"], review_at=check["retry_at"])
+        assert repeated == dict(after, receipt_reviews=repeated["receipt_reviews"])
         return row
     finally:
         page.close()
@@ -156,6 +170,27 @@ def run(host, page):
     expect(direct).to_contain_text("争议入账 ¥108")
     expect(summary).to_contain_text("净佣金¥0")
     expect(direct.get_by_text("扣回凭证")).to_be_visible()
+
+    # A read-only conversion gives an article, not a checkout path. The
+    # order and source must agree before and after the late merchant proof.
+    link, placed, paid = pages.sale(source, t, "pending-path")
+    pending = pages.statement(host, "sim-path", [pages.action("pending-path", source, t)])
+    pages.announce(host, pending, host.report()["as_of"], events=[placed, paid])
+    pages.wait(host, done=pending["id"])
+    page.set_viewport_size({"width": 320, "height": 844})
+    refresh.click()
+    late = view.locator("article").filter(has_text=placed["order"])
+    expect(late).to_contain_text("路径待核")
+    expect(late).not_to_contain_text("直接下单")
+    expect(summary).to_contain_text("直接成交 0 · 咨询后成交 1 · 路径待核 1")
+    assert page.locator("#sheet").evaluate("s=>s.scrollWidth <= s.clientWidth")
+    host.push(link, link)
+    refresh.click()
+    expect(late).to_contain_text("直接下单")
+    expect(summary).to_contain_text("直接成交 1 · 咨询后成交 1")
+    expect(summary).not_to_contain_text("路径待核")
+    expect(summary).to_contain_text("净佣金¥0")
+    page.set_viewport_size({"width": 1280, "height": 900})
 
     # A report without the explicit simulation marker must clear prior values.
     page.route("**/api/referrals/auto", lambda r: r.fulfill(json=host.report() | {"simulation": False}), times=1)
