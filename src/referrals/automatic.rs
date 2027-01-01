@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod partner;
 mod receipt_reviews;
 mod settlement;
+mod source_costs;
 mod statements;
 mod withdrawals;
 use settlement::{Sources, Statement};
@@ -132,6 +133,8 @@ enum Fact {
     },
     Withdrawal(withdrawals::Withdrawal),
     Bank(withdrawals::Bank),
+    SourceCost(source_costs::Charge),
+    CostAllocation(source_costs::Allocation),
 }
 use Fact::*;
 
@@ -162,6 +165,8 @@ impl Event {
             } => positive(received_cents) && money(cost_cents) && money(tax_cents),
             Withdrawal(w) => w.valid(),
             Bank(b) => positive(&b.credit_cents),
+            SourceCost(c) => money(&c.amount_cents),
+            CostAllocation(a) => money(&a.allocated_cents),
             Refund { refund_cents, .. } => positive(refund_cents),
             Reversal { reversal_cents, .. } => positive(reversal_cents),
             Attribution { .. } | FollowUp { .. } => true,
@@ -388,6 +393,7 @@ impl Stream {
         let mut contact_ids = std::collections::HashSet::new();
         let mut orders = BTreeMap::<&Id, Statement>::new();
         let mut withdrawals = withdrawals::Book::default();
+        let mut costs = source_costs::Book::default();
         let mut proofs = BTreeMap::new();
         let mut snapshots = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
@@ -421,6 +427,14 @@ impl Stream {
                 }
                 Bank(b) => {
                     withdrawals.bank(event.at, b);
+                    continue;
+                }
+                SourceCost(c) => {
+                    costs.charge(c);
+                    continue;
+                }
+                CostAllocation(a) => {
+                    costs.allocation(a);
                     continue;
                 }
                 _ => {
@@ -488,6 +502,18 @@ impl Stream {
                 sources.entry(l.source.clone()).or_default().qualified_leads += 1;
             }
         }
+        // A conflicting expense must never invalidate a bank receipt, a
+        // visit or a sale. Hold only the expense projection for review.
+        costs.check_proofs(|id| {
+            proofs.contains_key(id)
+                || visits.contains(id)
+                || self.statements.contains(id)
+                || withdrawals.uses(id)
+                || windows.contains_key(id)
+                || orders.contains_key(id)
+                || contacts.leads.contains_key(id)
+                || contacts.tickets.contains_key(id)
+        })?;
         let withdrawals =
             withdrawals.reconcile(&mut orders, &conflicts, &visits, &windows, &contacts);
         let reviews =
@@ -503,16 +529,10 @@ impl Stream {
             ));
         }
         contacts.check_due(self.as_of, &reviews);
-        let sources: Vec<_> = sources
-            .into_iter()
-            .map(|(source, totals)| {
-                let mut value = json!(totals);
-                value["source"] = json!(source);
-                value
-            })
-            .collect();
+        let (sources, source_totals) = costs.report(sources);
         Ok(
             json!({"simulation":true,"as_of":self.as_of,"orders":rows,"sources":sources,
+            "source_totals":source_totals,
             "leads":contacts.leads.into_values().collect::<Vec<_>>(),
             "tickets":contacts.tickets.into_values().collect::<Vec<_>>(),
             "statement_sync":self.statements.status(),"withdrawals":withdrawals,

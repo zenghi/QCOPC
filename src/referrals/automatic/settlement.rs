@@ -17,6 +17,10 @@ pub(super) struct Summary {
     path_pending: usize,
     #[serde(flatten)]
     money: Money,
+    // Only expenses already deducted from verified receipts can overlap
+    // with production costs, including shares of a batch deposit.
+    #[serde(skip)]
+    pub(super) order_costs: BTreeMap<Id, i64>,
 }
 
 #[derive(Default, Serialize)]
@@ -42,7 +46,18 @@ enum PurchasePath {
 }
 
 impl Summary {
-    fn add(&mut self, m: &Money, path: PurchasePath) {
+    pub(super) fn cash(&self) -> i64 {
+        self.money.received_cents - self.money.reversed_cents
+    }
+
+    pub(super) fn net(&self) -> i64 {
+        self.money.net_cents
+    }
+
+    fn add(&mut self, id: &Id, m: &Money, path: PurchasePath) {
+        if m.cost_cents > 0 {
+            self.order_costs.insert(id.clone(), m.cost_cents);
+        }
         self.orders += 1;
         match path {
             PurchasePath::Direct => self.direct += 1,
@@ -459,7 +474,7 @@ impl<'a> Statement<'a> {
                 sources
                     .entry(source.clone())
                     .or_default()
-                    .add(&result.1, path);
+                    .add(id, &result.1, path);
             }
             Ok(result)
         })();

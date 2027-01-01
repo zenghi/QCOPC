@@ -57,6 +57,10 @@ impl Pending {
 }
 
 impl Feed {
+    pub fn contains(&self, id: &Id) -> bool {
+        self.known.contains_key(id)
+    }
+
     pub fn count(&self) -> usize {
         self.known.len()
     }

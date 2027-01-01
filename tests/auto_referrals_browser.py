@@ -109,8 +109,12 @@ def run(host, page):
     expect(summary).to_contain_text("直接成交 1", timeout=12000)
     for label in ["咨询后成交 1", "有效咨询 1", "净佣金¥100", "成本 ¥8"]:
         expect(summary).to_contain_text(label)
-    direct = view.locator("article").filter(has_text=direct_id).first
-    assisted = view.locator("article").filter(has_text=buyer["order"]).first
+    # Source cost reviews also list order IDs. Match the actual order heading.
+    def order_card(key):
+        return view.locator("article").filter(has=page.get_by_text(key, exact=True))
+
+    direct = order_card(direct_id)
+    assisted = order_card(buyer["order"])
     expect(assisted).to_contain_text("咨询 "+buyer["lead"])
     expect(assisted).to_contain_text("已支付 · 待审核")
     expect(direct).to_contain_text("直接下单")
@@ -179,7 +183,7 @@ def run(host, page):
     pages.wait(host, done=pending["id"])
     page.set_viewport_size({"width": 320, "height": 844})
     refresh.click()
-    late = view.locator("article").filter(has_text=placed["order"])
+    late = order_card(placed["order"])
     expect(late).to_contain_text("路径待核")
     expect(late).not_to_contain_text("直接下单")
     expect(summary).to_contain_text("直接成交 0 · 咨询后成交 1 · 路径待核 1")

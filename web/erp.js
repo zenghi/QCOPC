@@ -381,8 +381,34 @@ function receiptReviews(reviews){
     </section>`).join('')}`;
 }
 
+// A missing fee is unknown. Only an explicit zero can be shown as free.
+function sourceResult(cash,net){
+  const result=net==null?'待核':money(net);
+  return `<div class="toolbar ref-result"><span>现金净入 ${money(cash)}</span>
+    <b${net==null||net<0?' class="erp-warn"':''}>扣费后收益 ${result}</b></div>`;
+}
+function sourceCosts({source,source_cost:c}){
+  if(!c)return '';
+  const verified=c.status==='verified';
+  const estimate=c.estimate_cents==null?'':`预估 ${money(c.estimate_cents)} · `;
+  const incurred=c.incurred_cents==null?'待核':money(c.incurred_cents);
+  const allocations=c.allocations.map(a=>`<p class="ref-code">订单 ${esc(a.order)} · ${verified?'已分摊':'待核分摊'} ${money(a.allocated_cents)}
+    <br>分摊凭证 ${esc(a.proof)}${!verified&&a.cost_proof?` · 关联制作费 ${esc(a.cost_proof)}`:''}</p>`).join('');
+  return `<div class="ref-cost">
+    <p>制作费 · ${estimate}已发生 ${incurred}</p>
+    ${verified?`<p>按单已分摊 ${money(c.allocated_cents)} · 按篇另扣 ${money(c.extra_cents)}</p>`:
+      `<p class="erp-warn">${esc(c.reason)}</p>`}
+    ${c.missing_orders?.length?`<p class="ref-code">缺归属凭证的订单 · ${c.missing_orders.map(esc).join('、')}</p>`:''}
+    ${c.conflict_proofs?.length?`<p class="ref-code">待核费用凭证 · ${c.conflict_proofs.map(esc).join('、')}</p>`:''}
+    ${sourceResult(c.cash_cents,verified?c.net_cents:null)}
+    ${c.proof||c.estimate_proof||allocations?`<details data-cost-source="${esc(source)}"><summary>查看费用凭证</summary>
+      ${c.estimate_proof?`<p class="ref-code">预估凭证 ${esc(c.estimate_proof)}</p>`:''}
+      ${c.proof?`<p class="ref-code">制作费凭证 ${esc(c.proof)}</p>`:''}${allocations}</details>`:''}
+  </div>`;
+}
+
 // Automatic evidence is read-only and never merged with imported examples.
-function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement_sync,withdrawals=[],receipt_reviews=[]}){
+function automaticReport({as_of,sources,source_totals:totals,orders,leads,tickets,reminders,statement_sync,withdrawals=[],receipt_reviews=[]}){
   const pending=statement_sync?.pending;
   const progress=pending?`<p class="ref-code" role="status">模拟账单 ${esc(pending.id)} · 第 ${fmt(pending.next_page)}/${fmt(pending.pages)} 页${pending.retry_at?'待自动重试':'读取中'}，已暂存 ${fmt(pending.staged)} 行。整批通过后更新归因。</p>`:
     statement_sync?.completed?`<p class="ref-code">最近核对的模拟账单 · ${esc(statement_sync.completed)}</p>`:'';
@@ -400,8 +426,9 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
   const sourceRow=s=>referralRow(titles.get(s.source)||'匿名来源',stamp(fmt(s.orders)+' 笔成交','blue'),`
     <p class="ref-code">${esc(s.source)}</p>
     <p>有效咨询 ${fmt(s.qualified_leads)} · 直接成交 ${fmt(s.direct)} · 咨询后成交 ${fmt(s.assisted??s.orders-s.direct)}${s.path_pending?' · 路径待核 '+fmt(s.path_pending):''}</p>
-    ${referralAmounts([['预计',s.estimated_cents],['已到账',s.received_cents],['待扣回',s.outstanding_cents],['净佣金',s.net_cents]])}
-    ${adjustments(s)}`);
+    ${referralAmounts([['预计',s.estimated_cents],['已到账',s.received_cents],['待扣回',s.outstanding_cents],['按单净佣金',s.net_cents]])}
+    ${adjustments(s)}
+    ${sourceCosts(s)}`);
   const evidenceRows=o=>{
     const rows=[['归因',o.proof,o.attributed_at],['支付',o.payment,o.paid_at],['审核',o.statement,o.reviewed_at],
       ['拨款',o.payout,o.disbursed_at],['到账',o.receipt,o.received_at]];
@@ -431,6 +458,13 @@ function automaticReport({as_of,sources,orders,leads,tickets,reminders,statement
     ${referralReminders(reminders)}
     ${withdrawals.length?`<h3>提现对账 · ${withdrawals.length} 个批次</h3>${withdrawals.map(withdrawalRow).join('')}`:''}
     <h3>来源收益 · ${sources.length} 个来源</h3>
+    ${totals&&(sources.length||totals.pending)?`<div class="ref-total">
+      <b>来源合计</b>
+      ${sourceResult(totals.cash_cents,totals.pending?null:totals.net_cents)}
+      ${totals.pending?`<p class="erp-warn">${fmt(totals.pending)} 个来源费用待核</p>`:''}
+      ${totals.unmatched?.length?`<p class="ref-code">待核原文 · ${totals.unmatched.map(esc).join('、')}</p>`:''}
+      <p>现金净入为到账减去实际扣回。按单净佣金已扣成本与税费，制作费仅扣未分摊部分。</p>
+    </div>`:''}
     ${sources.map(sourceRow).join('')}
     <h3>厂商订单 · ${orders.length} 笔</h3>
     ${orders.map(orderRow).join('')}
@@ -468,7 +502,7 @@ function openAutoReferrals(){
       if(data.simulation!==true)throw Error();
       const next=JSON.stringify(data);
       if(version!==next){
-        const key=d=>d.dataset.order||'batch:'+d.dataset.withdrawal;
+        const key=d=>d.dataset.order||(d.dataset.costSource?'cost:'+d.dataset.costSource:'batch:'+d.dataset.withdrawal);
         const open=new Set([...report.querySelectorAll('details[open]')].map(key));
         report.innerHTML=automaticReport(data);
         for(const d of report.querySelectorAll('details'))d.open=open.has(key(d));

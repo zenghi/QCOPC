@@ -121,12 +121,20 @@ pub(super) struct Book<'a> {
     batches: BTreeMap<&'a Id, Batch<'a>>,
     held: BTreeSet<&'a Id>,
     claims: BTreeMap<&'a Id, (&'a Id, Role)>,
+    statement_oids: BTreeSet<&'a Id>,
     actions: BTreeMap<&'a Id, &'a Id>,
     orders: BTreeMap<&'a Id, &'a Id>,
     line_count: usize,
 }
 
 impl<'a> Book<'a> {
+    pub fn uses(&self, id: &Id) -> bool {
+        self.claims.contains_key(id)
+            || self.statement_oids.contains(id)
+            || self.actions.contains_key(id)
+            || self.orders.contains_key(id)
+    }
+
     fn claim(&mut self, batch: &'a Id, id: &'a Id, role: Role) {
         if let Some((owner, prior)) = self.claims.get(id) {
             if *owner != batch || *prior != role {
@@ -142,6 +150,7 @@ impl<'a> Book<'a> {
         self.claim(&w.batch, &w.reference, Role::Reference);
         self.line_count += w.lines.len();
         for line in &w.lines {
+            self.statement_oids.insert(&line.statement_oid);
             for owner in [
                 self.orders.insert(&line.order, &w.batch),
                 self.actions.insert(&line.action, &w.batch),

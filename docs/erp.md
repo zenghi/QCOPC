@@ -41,12 +41,14 @@ python3 -B tests/auto_referrals.py
 python3 -B tests/merchant_recovery.py
 python3 -B tests/partner_sync.py
 python3 -B tests/withdrawals.py
+python3 -B tests/source_costs.py
 python3 -B tests/auto_referrals_browser.py
 python3 -B tests/publisher_recovery.py
 python3 -B tests/receipt_browser.py
 python3 -B tests/receipt_alerts.py
 python3 -B tests/receipt_review_browser.py
 python3 -B tests/withdrawals_browser.py
+python3 -B tests/source_costs_browser.py
 ```
 
 演练主机的负责人可在 **工厂与仓储 → 自动转介对账 · 模拟** 查看提醒、来源收益、订单、匿名咨询和售后。展开 **查看凭证** 核对各阶段的编号和时间。页面每 5 秒读取一次，也可立即刷新。刷新不会推进模拟时间。浏览器测试模拟手机视口，主机仅监听本机回环地址。
@@ -64,11 +66,30 @@ python3 -B tests/withdrawals_browser.py
 | `attribution`、`placed`、`paid` | 匹配归因、订单与支付。预计佣金按扣除退款后的订单金额乘费率，向下取整到分 |
 | `review`、`payout`、`received` | 审核、拨款、到账分别核对，阶段金额不可相加。逐单回单须与拨款等额，每单只允许一种入账方式 |
 | `withdrawal`、`bank` | 核对提现明细和独立银行流水。整批一致才分摊，不能与逐单回单并用 |
+| `source_cost`、`cost_allocation` | 分开记录制作费预估、实际发生额和已有按单成本中的分摊。缺证只暂停扣费后收益 |
 | `refund`、`reversal` | 可分次退款和扣回。退款降低预计佣金，已到账的超额部分列为待扣回。收到扣回凭证才减少净佣金 |
 | `inquiry`、`answer` | 记录匿名咨询、答复和下一次复查时间。等待客户决定也会产生到期提醒 |
 | `ticket`、`accept`、`follow_up` | 厂商确认接手前由执行端负责。须有对应下单记录才能确认接手，接手后设置新的复查时间，凭回访凭证关闭工单 |
 
 **净佣金 = 已到账 − 已扣回 − 成本 − 税费**，全额退款后仍有成本时可为负数。缺证可补送，系统按事件时间重新核算。跨订单复用单据、同一订单有相互冲突的归因等情况转为待核，相关订单不计入来源汇总。争议入账 `unallocated_cents` 显示原到账凭证金额，需另核扣回，不能再加进净佣金。没有手工覆盖冲突凭证的入口。
+
+### 按来源核对一次性制作费
+
+在 **自动转介对账 · 模拟 → 来源收益** 查看每篇和合计。现金净入等于到账减实际扣回，已到账金额已扣提现手续费。按单净佣金再减按单成本和税费。**扣费后收益 = 按单净佣金 −（实际制作费 − 按单已分摊）**。订单退款先挂待扣，实际扣回时才减少现金。无订单、到账前全退也保留已发生制作费。
+
+模拟厂商通过原事件接口补送两种独立凭证。所有金额均为整数分，所有编号沿用 `sim-` 限制。每篇最多一张预估单和一张实际费用单，重送须保留原始事件时间和字段。
+
+- `source_cost` 含已发布原文回执 `source`、独立凭证 `proof`、金额 `amount_cents` 和阶段 `stage`。预估 `estimated` 只展示，实际发生 `incurred` 才入账。免费也要有明确的零元凭证。商品进价、预算和预计佣金不会生成费用。
+- 每笔已扣正数成本的订单须有一条 `cost_allocation`。提供同篇 `source`、订单 `order`、独立分摊凭证 `proof`、实际制作费凭证 `cost_proof`，以及该单已含制作费 `allocated_cents`。全属其他费用时填 0。逐单到账和合并提现遵守同一规则。分摊不得超过该单已扣成本，合计不得超过该篇实际制作费。
+- `sources[].source_cost` 给出现金净入、预估、实际、分摊、另扣和扣费后收益。缺证、超额或凭证冲突时，`status` 为 `pending`，`net_cents` 为 `null`，按提示核对订单与凭证。原有订单及来源的 `net_cents` 仍是按单净佣金。原文回执尚未核实时，费用来源列入 `source_totals.unmatched`，不新建文章。存在待核来源时，合计 `source_totals.net_cents` 也为空。补齐缺证后自动重算，冲突不能靠重复投递覆盖。
+
+[三篇演练](../tests/source_costs.py)中每篇实际制作费 8 元。甲两单各到账 9.90 元，已扣按单成本 3 元与 5 元。乙到账前全退，丙没有订单，两篇扣费后各为 −8 元。只改变甲的费用归属凭证，核对以下结果。
+
+| 甲已分摊 | 甲按篇另扣 | 甲扣费后 | 三篇合计 | 甲再实际扣回 9.90 元后三篇合计 |
+|---:|---:|---:|---:|---:|
+| 0 | 8 | 3.80 | −12.20 | −22.10 |
+| 3 | 5 | 6.80 | −9.20 | −19.10 |
+| 8 | 0 | 11.80 | −4.20 | −14.10 |
 
 ### 隔离配置与事件接口
 
