@@ -205,6 +205,17 @@ struct Contacts {
     reminders: Vec<super::Reminder>,
 }
 
+#[derive(Default)]
+struct Visits<'a> {
+    proofs: BTreeSet<&'a Id>,
+    disputed: BTreeSet<&'a Event>,
+}
+
+struct Projection<'a> {
+    report: Value,
+    conflicting_evidence: BTreeSet<&'a Event>,
+}
+
 impl Contacts {
     fn apply(&mut self, e: &Event, placed: &BTreeMap<&Id, i64>) -> Validation<()> {
         let at = e.at;
@@ -278,6 +289,67 @@ impl Contacts {
             _ => return Err("未知跟进事件".into()),
         }
         Ok(())
+    }
+
+    fn reconcile<'a>(
+        &mut self,
+        events: Vec<&'a Event>,
+        placed: &BTreeMap<&Id, i64>,
+        proofs: &BTreeMap<&Id, &Id>,
+    ) -> Validation<Visits<'a>> {
+        let mut contact_ids = std::collections::HashSet::new();
+        let mut visits = Visits::default();
+        let mut follow_ups = Vec::new();
+        let mut visited_tickets = BTreeSet::new();
+        let mut repeated_tickets = BTreeSet::new();
+        let mut repeated_proofs = BTreeSet::new();
+        for event in events {
+            let subject = match &event.fact {
+                Answer { lead, .. } if !self.leads.contains_key(lead) => continue,
+                Accept { ticket, .. } if !self.tickets.contains_key(ticket) => continue,
+                FollowUp { ticket, proof } => {
+                    if self
+                        .tickets
+                        .get(ticket)
+                        .is_some_and(|t| t.accepted_at.is_some())
+                    {
+                        follow_ups.push((ticket, proof, event));
+                        if !visited_tickets.insert(ticket) {
+                            repeated_tickets.insert(ticket);
+                        }
+                        if !visits.proofs.insert(proof) {
+                            repeated_proofs.insert(proof);
+                        }
+                    }
+                    continue;
+                }
+                Inquiry { lead, .. } | Answer { lead, .. } => lead,
+                Ticket { ticket, .. } | Accept { ticket, .. } => ticket,
+                _ => unreachable!(),
+            };
+            require(
+                contact_ids.insert((std::mem::discriminant(&event.fact), subject)),
+                "跟进事件冲突",
+            )?;
+            self.apply(event, placed)?;
+        }
+        // A shared proof must not close either ticket. Preserve the accepted
+        // handoff and reserve all proof IDs, even the ones awaiting review.
+        for (ticket, proof, event) in follow_ups {
+            if repeated_tickets.contains(ticket)
+                || repeated_proofs.contains(proof)
+                || proofs.contains_key(proof)
+            {
+                visits.disputed.insert(event);
+            } else {
+                self.apply(event, placed)?;
+            }
+        }
+        require(
+            self.tickets.keys().all(|id| !self.leads.contains_key(id)),
+            "咨询与工单须用不同编号",
+        )?;
+        Ok(visits)
     }
 
     fn check_due(&mut self, clock: i64, reviews: &[receipt_reviews::Review]) {
@@ -382,7 +454,28 @@ impl Stream {
         )
     }
 
-    fn project(&self, ledger: &Ledger, engine: &Engine) -> Validation<Value> {
+    // Older versions ignored visits once a settlement document conflicted.
+    // Keep those journals readable, but reject any newly conflicting evidence.
+    fn checked_report(
+        &self,
+        ledger: &Ledger,
+        engine: &Engine,
+        saved: Option<&str>,
+    ) -> Validation<Value> {
+        let next = self.project(ledger, engine)?;
+        if !next.conflicting_evidence.is_empty() {
+            let previous = Self::load(saved)?;
+            let old = previous.project(ledger, engine)?;
+            require(
+                next.conflicting_evidence
+                    .is_subset(&old.conflicting_evidence),
+                "回访凭证重复或冲突",
+            )?;
+        }
+        Ok(next.report)
+    }
+
+    fn project(&self, ledger: &Ledger, engine: &Engine) -> Validation<Projection<'_>> {
         let deadlines: Deadlines = ledger
             .goals
             .iter()
@@ -390,15 +483,13 @@ impl Stream {
             .collect();
         let windows = windows(ledger, &deadlines);
         let mut contacts = Contacts::default();
-        let mut contact_ids = std::collections::HashSet::new();
         let mut orders = BTreeMap::<&Id, Statement>::new();
         let mut withdrawals = withdrawals::Book::default();
         let mut costs = source_costs::Book::default();
         let mut proofs = BTreeMap::new();
+        let mut documents = Vec::new();
         let mut snapshots = BTreeSet::new();
-        let mut conflicts = BTreeSet::new();
         let mut contact_events = Vec::new();
-        let mut visits = BTreeSet::new();
         let mut placed = BTreeMap::new();
         for event in &self.events {
             let (order, proof) = match &event.fact {
@@ -442,53 +533,24 @@ impl Stream {
                     continue;
                 }
             };
-            if let Some(old) = proof.and_then(|id| proofs.insert(id, order)) {
-                conflicts.insert(old);
-                conflicts.insert(order);
-            }
             orders.entry(order).or_default().add(event);
+            if let Some(id) = proof {
+                documents.push((id, event));
+                if let Some(previous) = proofs.insert(id, order) {
+                    // The same ID can be a checkout proof on one order
+                    // and a settlement document on another.
+                    for owner in [previous, order] {
+                        orders.get_mut(owner).expect("indexed order").dispute(id);
+                    }
+                }
+            }
         }
-        withdrawals.check_claims(&orders, &proofs, &mut conflicts)?;
+        withdrawals.check_claims(&mut orders, &proofs)?;
         // Conflicting vendor orders cannot transfer responsibility. An
         // orphan received before its prerequisite must not consume the
         // visit proof or block a later, correctly timed follow-up.
-        placed.retain(|order, _| !conflicts.contains(order) && !orders[order].conflict);
-        for event in contact_events {
-            let subject = match &event.fact {
-                Answer { lead, .. } if !contacts.leads.contains_key(lead) => continue,
-                Accept { ticket, .. } if !contacts.tickets.contains_key(ticket) => continue,
-                FollowUp { ticket, .. }
-                    if contacts
-                        .tickets
-                        .get(ticket)
-                        .is_none_or(|t| t.accepted_at.is_none()) =>
-                {
-                    continue
-                }
-                Inquiry { lead, .. } | Answer { lead, .. } => lead,
-                Ticket { ticket, .. } | Accept { ticket, .. } | FollowUp { ticket, .. } => ticket,
-                _ => unreachable!(),
-            };
-            require(
-                contact_ids.insert((std::mem::discriminant(&event.fact), subject)),
-                "跟进事件冲突",
-            )?;
-            if let FollowUp { proof, .. } = &event.fact {
-                require(visits.insert(proof), "回访凭证已使用")?;
-            }
-            contacts.apply(event, &placed)?;
-        }
-        require(
-            visits.iter().all(|proof| !proofs.contains_key(proof)),
-            "回访凭证与订单凭证冲突",
-        )?;
-        require(
-            contacts
-                .tickets
-                .keys()
-                .all(|id| !contacts.leads.contains_key(id)),
-            "咨询与工单须用不同编号",
-        )?;
+        placed.retain(|order, _| !orders[order].checkout_conflict);
+        let visits = contacts.reconcile(contact_events, &placed, &proofs)?;
         require(
             orders.len() + contacts.tickets.len() + contacts.leads.len() <= MAX_RECORDS,
             "演练记录已达上限",
@@ -506,7 +568,7 @@ impl Stream {
         // visit or a sale. Hold only the expense projection for review.
         costs.check_proofs(|id| {
             proofs.contains_key(id)
-                || visits.contains(id)
+                || visits.proofs.contains(id)
                 || self.statements.contains(id)
                 || withdrawals.uses(id)
                 || windows.contains_key(id)
@@ -514,30 +576,30 @@ impl Stream {
                 || contacts.leads.contains_key(id)
                 || contacts.tickets.contains_key(id)
         })?;
-        let withdrawals =
-            withdrawals.reconcile(&mut orders, &conflicts, &visits, &windows, &contacts);
-        let reviews =
-            receipt_reviews::project(engine, ledger, &deadlines, &orders, &conflicts, &contacts);
+        let withdrawals = withdrawals.reconcile(&mut orders, &visits.proofs, &windows, &contacts);
+        let reviews = receipt_reviews::project(engine, ledger, &deadlines, &orders, &contacts);
         let mut rows = Vec::new();
         for (id, statement) in orders {
-            rows.push(statement.row(
-                id,
-                conflicts.contains(id),
-                &windows,
-                &mut contacts,
-                &mut sources,
-            ));
+            rows.push(statement.row(id, &windows, &mut contacts, &mut sources));
         }
         contacts.check_due(self.as_of, &reviews);
         let (sources, source_totals) = costs.report(sources);
-        Ok(
-            json!({"simulation":true,"as_of":self.as_of,"orders":rows,"sources":sources,
+        let report = json!({"simulation":true,"as_of":self.as_of,"orders":rows,"sources":sources,
             "source_totals":source_totals,
             "leads":contacts.leads.into_values().collect::<Vec<_>>(),
             "tickets":contacts.tickets.into_values().collect::<Vec<_>>(),
             "statement_sync":self.statements.status(),"withdrawals":withdrawals,
-            "receipt_reviews":reviews,"reminders":contacts.reminders}),
-        )
+            "visit_reviews":visits.disputed,"receipt_reviews":reviews,"reminders":contacts.reminders});
+        let mut conflicting_evidence = visits.disputed;
+        conflicting_evidence.extend(
+            documents
+                .into_iter()
+                .filter_map(|(id, e)| visits.proofs.contains(id).then_some(e)),
+        );
+        Ok(Projection {
+            report,
+            conflicting_evidence,
+        })
     }
 }
 
@@ -551,7 +613,11 @@ fn process(engine: Engine, delivery: Option<Delivery>) -> Response {
         if let Some(data) = delivery {
             stream.merge(data, &engine.target)?;
         }
-        let report = stream.project(ledger, &engine)?;
+        let report = if push {
+            stream.checked_report(ledger, &engine, saved)?
+        } else {
+            stream.project(ledger, &engine)?.report
+        };
         let update = if before != version(&stream) {
             Some(serde_json::to_string(&stream).map_err(|_| WRITE_FAILED)?)
         } else {

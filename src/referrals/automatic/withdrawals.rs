@@ -189,9 +189,8 @@ impl<'a> Book<'a> {
 
     pub fn check_claims(
         &mut self,
-        orders: &BTreeMap<&'a Id, Statement<'a>>,
+        orders: &mut BTreeMap<&'a Id, Statement<'a>>,
         proofs: &BTreeMap<&'a Id, &'a Id>,
-        conflicts: &mut BTreeSet<&'a Id>,
     ) -> Validation<()> {
         require(
             self.batches.len() <= MAX_RECORDS && self.line_count <= MAX_RECORDS * 2,
@@ -202,13 +201,13 @@ impl<'a> Book<'a> {
         for (id, (batch, _)) in &self.claims {
             if let Some(order) = proofs.get(id) {
                 self.held.insert(batch);
-                conflicts.insert(order);
+                orders.get_mut(order).expect("indexed order").dispute(id);
             }
         }
         for (order, batch) in &self.orders {
-            if orders.get(order).is_some_and(Statement::has_receipt) {
+            if let Some(statement) = orders.get_mut(order).filter(|s| s.has_receipt()) {
                 self.held.insert(batch);
-                conflicts.insert(order);
+                statement.settlement_conflict = true;
             }
         }
         Ok(())
@@ -217,7 +216,6 @@ impl<'a> Book<'a> {
     pub fn reconcile(
         mut self,
         orders: &mut BTreeMap<&'a Id, Statement<'a>>,
-        conflicts: &BTreeSet<&'a Id>,
         visits: &BTreeSet<&'a Id>,
         windows: &Windows,
         contacts: &Contacts,
@@ -233,7 +231,7 @@ impl<'a> Book<'a> {
                 let plan = if self.held.contains(id) {
                     Err("提现、流水或订单凭证重复或冲突".into())
                 } else {
-                    batch.plan(orders, conflicts, windows, contacts)
+                    batch.plan(orders, windows, contacts)
                 };
                 let mut allocations = Vec::new();
                 let mut credit = 0;
@@ -277,7 +275,6 @@ impl<'a> Batch<'a> {
     fn plan(
         &self,
         orders: &BTreeMap<&'a Id, Statement<'a>>,
-        conflicts: &BTreeSet<&'a Id>,
         windows: &Windows,
         contacts: &Contacts,
     ) -> Result<Option<Vec<Share<'a>>>, String> {
@@ -302,9 +299,6 @@ impl<'a> Batch<'a> {
         let mut parts = Vec::new();
         for (line, fee) in w.lines.iter().zip(w.fees()) {
             let problem = |reason: &str| format!("订单 {} · {reason}", line.order.0);
-            if conflicts.contains(&line.order) {
-                return Err(problem("订单凭证冲突"));
-            }
             let order = orders.get(&line.order).ok_or_else(|| problem("待补订单"))?;
             let share = self.booked_at.map(|at| Share {
                 batch: &w.batch,

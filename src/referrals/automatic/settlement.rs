@@ -81,7 +81,8 @@ impl Summary {
 
 #[derive(Default)]
 pub(super) struct Statement<'a> {
-    pub(super) conflict: bool,
+    pub(super) checkout_conflict: bool,
+    pub(super) settlement_conflict: bool,
     placed: Option<i64>,
     amount: i64,
     paid: Option<i64>,
@@ -94,9 +95,9 @@ pub(super) struct Statement<'a> {
     source: Option<&'a Id>,
     proof: Option<&'a Id>,
     action: Option<&'a Action>,
-    review: Option<Entry<'a>>,
-    payout: Option<Entry<'a>>,
-    received: Option<Entry<'a>>,
+    reviews: Vec<Entry<'a>>,
+    payouts: Vec<Entry<'a>>,
+    receipts: Vec<Entry<'a>>,
     pub(super) share: Option<Share<'a>>,
     cost: i64,
     tax: i64,
@@ -110,14 +111,33 @@ struct Entry<'a> {
     cents: i64,
 }
 
+// Never select a winner by timestamp or lexical document order.
+fn single<'a>(entries: &[Entry<'a>]) -> Option<Entry<'a>> {
+    match entries {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
 impl<'a> Statement<'a> {
+    pub(super) fn dispute(&mut self, id: &Id) {
+        if self.proof == Some(id)
+            || self.payment == Some(id)
+            || self.action.is_some_and(|a| &a.id == id)
+        {
+            self.checkout_conflict = true;
+        } else {
+            self.settlement_conflict = true;
+        }
+    }
+
     pub(super) fn add(&mut self, event: &'a Event) {
         let at = event.at;
         let entry = |id, cents| Entry { at, id, cents };
-        self.conflict |= match &event.fact {
+        match &event.fact {
             Placed { amount_cents, .. } => {
                 self.amount = *amount_cents;
-                self.placed.replace(at).is_some()
+                self.checkout_conflict |= self.placed.replace(at).is_some();
             }
             Paid {
                 payment,
@@ -130,7 +150,7 @@ impl<'a> Statement<'a> {
                 self.payment = Some(payment);
                 self.eligible = *eligible;
                 self.rate = *rate_bps;
-                self.paid.replace(at).is_some()
+                self.checkout_conflict |= self.paid.replace(at).is_some();
             }
             Attribution {
                 source,
@@ -139,7 +159,7 @@ impl<'a> Statement<'a> {
                 ..
             } => {
                 let duplicate = self.proof.replace(proof).is_some();
-                duplicate || self.merge_source(at, source, lead.as_ref())
+                self.checkout_conflict |= duplicate || self.merge_source(at, source, lead.as_ref());
             }
             Partner { action, lead } => {
                 let changed = self.action.is_some_and(|prev| {
@@ -151,21 +171,25 @@ impl<'a> Statement<'a> {
                 if self.action.is_none_or(|prev| action.state > prev.state) {
                     self.action = Some(action);
                 }
-                changed || self.merge_source(at, &action.sub_id1, lead.as_ref())
+                self.checkout_conflict |=
+                    changed || self.merge_source(at, &action.sub_id1, lead.as_ref());
             }
             Review {
                 statement,
                 approved_cents,
                 ..
-            } => self
-                .review
-                .replace(entry(statement, *approved_cents))
-                .is_some(),
+            } => {
+                self.reviews.push(entry(statement, *approved_cents));
+                self.settlement_conflict |= self.reviews.len() > 1;
+            }
             Payout {
                 payout,
                 payout_cents,
                 ..
-            } => self.payout.replace(entry(payout, *payout_cents)).is_some(),
+            } => {
+                self.payouts.push(entry(payout, *payout_cents));
+                self.settlement_conflict |= self.payouts.len() > 1;
+            }
             Received {
                 receipt,
                 received_cents,
@@ -175,9 +199,8 @@ impl<'a> Statement<'a> {
             } => {
                 self.cost = *cost_cents;
                 self.tax = *tax_cents;
-                self.received
-                    .replace(entry(receipt, *received_cents))
-                    .is_some()
+                self.receipts.push(entry(receipt, *received_cents));
+                self.settlement_conflict |= self.receipts.len() > 1;
             }
             Refund {
                 proof,
@@ -185,7 +208,6 @@ impl<'a> Statement<'a> {
                 ..
             } => {
                 self.refunds.push(entry(proof, *refund_cents));
-                false
             }
             Reversal {
                 proof,
@@ -193,10 +215,9 @@ impl<'a> Statement<'a> {
                 ..
             } => {
                 self.reversals.push(entry(proof, *reversal_cents));
-                false
             }
             _ => unreachable!("non-order event"),
-        };
+        }
     }
 
     // A merchant link and a network conversion are independent supporting
@@ -239,15 +260,15 @@ impl<'a> Statement<'a> {
         }
         m.estimated_cents = self.earned(i64::MAX);
         let mut status = "estimated";
-        if let Some(review) = self.review {
+        if let Some(review) = single(&self.reviews) {
             if review.at < paid || review.cents > self.earned(review.at) {
                 return Err("审核额或时间不符");
             }
             m.approved_cents = review.cents;
             status = "approved";
         }
-        if let Some(out) = self.payout {
-            let review = self.review.ok_or("待审核单")?;
+        if let Some(out) = single(&self.payouts) {
+            let review = single(&self.reviews).ok_or("待审核单")?;
             if out.at < review.at || out.cents != review.cents.min(self.earned(out.at)) {
                 return Err("拨款与审核单不符");
             }
@@ -256,7 +277,7 @@ impl<'a> Statement<'a> {
         }
         // A shared bank credit is a single batch document. Keep the gross
         // commission for refund liability and deduct the transfer fee once.
-        let bank = match (self.received, share) {
+        let bank = match (single(&self.receipts), share) {
             (Some(_), Some(_)) => return Err("同一订单有两种入账凭证"),
             (Some(single), None) => Some((single.at, single.cents)),
             (None, Some(part)) => {
@@ -267,7 +288,7 @@ impl<'a> Statement<'a> {
         };
         let mut gross = 0;
         if let Some((at, cents)) = bank {
-            let out = self.payout.ok_or("待拨款凭证")?;
+            let out = single(&self.payouts).ok_or("待拨款凭证")?;
             if at < out.at || cents != out.cents {
                 return Err("入账与拨款不符");
             }
@@ -306,6 +327,9 @@ impl<'a> Statement<'a> {
         windows: &Windows,
         contacts: &Contacts,
     ) -> Result<(&'a Id, i64), &'static str> {
+        if self.checkout_conflict {
+            return Err("订单、来源或支付凭证冲突");
+        }
         let placed = self.placed.ok_or("待厂商订单")?;
         let source = self.source.ok_or("待来源凭证")?;
         let linked = self.link.ok_or("待来源时间")?;
@@ -338,7 +362,7 @@ impl<'a> Statement<'a> {
     ) -> Option<(&'a Id, super::receipt_reviews::Payment<'a>)> {
         let (source, placed) = self.matched(candidates, contacts).ok()?;
         let paid_at = self.paid?;
-        if self.conflict || paid_at < placed || self.amount != self.paid_amount {
+        if paid_at < placed || self.amount != self.paid_amount {
             return None;
         }
         Some((
@@ -353,6 +377,11 @@ impl<'a> Statement<'a> {
     }
 
     fn evaluate(&self, share: Option<Share<'a>>) -> Result<(&'static str, Money), &'static str> {
+        // Checkout and support are already reconciled independently. Hold
+        // every cent, including when this order belongs to a shared credit.
+        if self.settlement_conflict {
+            return Err("结算凭证冲突，请内部核账");
+        }
         if let Some(action) = self.action {
             if action.state == ActionState::Reversed {
                 return Err("联盟转化已撤销，请核对退款与扣回");
@@ -361,9 +390,9 @@ impl<'a> Statement<'a> {
                 return Err("联盟转化与订单金额不符");
             }
         }
-        let has_settlement = self.review.is_some()
-            || self.payout.is_some()
-            || self.received.is_some()
+        let has_settlement = !self.reviews.is_empty()
+            || !self.payouts.is_empty()
+            || self.has_receipt()
             || !self.reversals.is_empty();
         let Some(paid) = self.paid else {
             if has_settlement || !self.refunds.is_empty() {
@@ -387,7 +416,7 @@ impl<'a> Statement<'a> {
     }
 
     pub(super) fn has_receipt(&self) -> bool {
-        self.received.is_some()
+        !self.receipts.is_empty()
     }
 
     // Dry-run the same settlement used by the final order projection.
@@ -402,8 +431,7 @@ impl<'a> Statement<'a> {
     ) -> Result<(), &'static str> {
         let (source, placed) = self.matched(windows, contacts)?;
         let action = self.action.ok_or("待联盟转化凭证")?;
-        if self.conflict
-            || self.received.is_some()
+        if self.has_receipt()
             || !self.paid.is_some_and(|paid| paid >= placed)
             || self.paid_amount != self.amount
             || !self.eligible
@@ -417,7 +445,7 @@ impl<'a> Statement<'a> {
         {
             return Err("转化、订单或来源不符");
         }
-        let payout = self.payout.ok_or("待逐单拨款凭证")?;
+        let payout = single(&self.payouts).ok_or("待逐单拨款凭证")?;
         if payout.at > withdrawn_at
             || payout.cents != line.earnings_cents
             || payout.cents > self.earned(withdrawn_at)
@@ -431,25 +459,25 @@ impl<'a> Statement<'a> {
     pub(super) fn row(
         &self,
         id: &Id,
-        duplicate: bool,
         windows: &Windows,
         contacts: &mut Contacts,
         sources: &mut Sources,
     ) -> Value {
+        let review = single(&self.reviews);
+        let payout = single(&self.payouts);
+        let receipt = single(&self.receipts);
         let mut value = json!({"order":id,"source":self.source,"lead":self.lead,"amount_cents":self.amount,
             "action_state":self.action.map(|a| &a.state),"action_id":self.action.map(|a| &a.id),
-            "payment":self.payment,"proof":self.proof.or_else(|| self.action.map(|a| &a.id)),"statement":self.review.map(|e|e.id),
-            "payout":self.payout.map(|e|e.id),"receipt":self.received.map(|e|e.id),
+            "payment":self.payment,"proof":self.proof.or_else(|| self.action.map(|a| &a.id)),"statement":review.map(|e|e.id),
+            "payout":payout.map(|e|e.id),"receipt":receipt.map(|e|e.id),
             "refunds":self.refunds,"reversals":self.reversals,
             "placed_at":self.placed,"paid_at":self.paid,"attributed_at":self.link,
-            "reviewed_at":self.review.map(|e|e.at),"disbursed_at":self.payout.map(|e|e.at),
+            "reviewed_at":review.map(|e|e.at),"disbursed_at":payout.map(|e|e.at),
             "withdrawal":self.share.map(|s|s.batch),
-            "received_at":self.received.map(|e|e.at).or_else(||self.share.map(|s|s.at))});
+            "received_at":receipt.map(|e|e.at).or_else(||self.share.map(|s|s.at))});
         let mut path = PurchasePath::Pending;
+        let mut payment_confirmed = false;
         let result = (|| {
-            if duplicate || self.conflict {
-                return Err("凭证重复或记录冲突");
-            }
             let (source, placed) = self.matched(windows, contacts)?;
             // A voided conversion or a commission dispute does not make a
             // confirmed buyer an unanswered prospect again.
@@ -457,6 +485,7 @@ impl<'a> Statement<'a> {
                 if paid < placed || self.amount != self.paid_amount {
                     return Err("核对支付时间和金额");
                 }
+                payment_confirmed = true;
                 if let Some(l) = self.lead.and_then(|key| contacts.leads.get_mut(key)) {
                     l.decision_at = Some(l.decision_at.map_or(paid, |old| old.min(paid)));
                 }
@@ -482,12 +511,18 @@ impl<'a> Statement<'a> {
             Ok((status, m)) => (status, "", m),
             Err(reason) => ("unverified", reason, Money::default()),
         };
-        // Keep disputed receipt amounts visible without crediting either source.
-        value["unallocated_cents"] = json!(if status == "unverified" {
-            self.received.map_or(0, |e| e.cents)
-        } else {
-            0
+        // Multiple receipts may represent the same transfer. Surface their
+        // common face value once, never sum them or guess between amounts.
+        let disputed = self.receipts.first().filter(|first| {
+            status == "unverified" && self.receipts.iter().all(|r| r.cents == first.cents)
         });
+        value["unallocated_cents"] = json!(disputed.map_or(0, |e| e.cents));
+        if self.settlement_conflict {
+            value["settlement_review"] = json!({
+                "payment_confirmed":payment_confirmed,
+                "reviews":self.reviews, "payouts":self.payouts, "receipts":self.receipts,
+            });
+        }
         value["path"] = json!(path);
         value["status"] = json!(status);
         value["reason"] = json!(reason);

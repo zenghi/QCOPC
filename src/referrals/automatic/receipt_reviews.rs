@@ -7,7 +7,7 @@ use crate::{
     engine::sim_receipts::{CheckState, Phase, Progress},
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Serialize)]
 pub(super) struct Payment<'a> {
@@ -125,7 +125,6 @@ pub(super) fn project<'a>(
     ledger: &'a Ledger,
     deadlines: &Deadlines,
     orders: &BTreeMap<&'a Id, Statement<'a>>,
-    conflicts: &BTreeSet<&Id>,
     contacts: &Contacts,
 ) -> Vec<Review<'a>> {
     if orders.is_empty() || !engine.referral_simulation {
@@ -159,11 +158,8 @@ pub(super) fn project<'a>(
     }
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (order, statement) in orders {
-        if !conflicts.contains(order) {
-            if let Some((source, payment)) = statement.pending_payment(order, &candidates, contacts)
-            {
-                groups.entry(source).or_default().push(payment);
-            }
+        if let Some((source, payment)) = statement.pending_payment(order, &candidates, contacts) {
+            groups.entry(source).or_default().push(payment);
         }
     }
     let t = now();

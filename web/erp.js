@@ -226,9 +226,14 @@ function referralReminders(reminders){
   return `<h3>内部提醒 · 待跟进 ${pending.length} · 已处理 ${reminders.length-pending.length}</h3>
     ${pending.map(r=>`<p class="erp-warn">${esc(r.id)} · 应于 ${referralDate(r.due_at)} 跟进</p>`).join('')}`;
 }
-function referralContacts(leads,tickets,reviews=[]){
+function referralContacts(leads,tickets,reviews=[],visitReviews=[]){
   const pending=new Set();
   for(const r of reviews)for(const o of r.orders)if(o.lead)pending.add(r.source+'/'+o.lead);
+  const disputed=new Map();
+  for(const v of visitReviews){
+    if(!disputed.has(v.ticket))disputed.set(v.ticket,[]);
+    disputed.get(v.ticket).push(`<p class="ref-code">${esc(v.proof)} · ${referralDate(v.at)}</p>`);
+  }
   const decision=l=>{
     if(!l.decision_at&&pending.has(l.source+'/'+l.lead))return '<p class="erp-warn">已收到支付凭证 · 发布回执待核，请勿催单</p>';
     if(!l.answered_at)return '';
@@ -243,6 +248,7 @@ function referralContacts(leads,tickets,reviews=[]){
     <h3>售后工单 · ${tickets.length} 单</h3>
     ${tickets.map(t=>referralRow(t.ticket+' · '+t.order,t.closed_at?stamp('已回访','mint'):t.accepted_at?stamp('厂商已接手','blue'):stamp('执行端负责','amber'),`
       <p>${t.accepted_at?'厂商确认 '+referralDate(t.accepted_at):'等待厂商确认接手'} · 复查 ${referralDate(t.follow_up)}</p>
+      ${disputed.has(t.ticket)?`<p class="erp-warn">回访凭证冲突，请内部复核</p>${disputed.get(t.ticket).join('')}`:''}
       ${t.closed_at?`<p>回访凭证 ${esc(t.proof)} · ${referralDate(t.closed_at)}</p>`:''}`)).join('')}`;
 }
 
@@ -381,6 +387,19 @@ function receiptReviews(reviews){
     </section>`).join('')}`;
 }
 
+function settlementReviews(orders){
+  const held=orders.filter(o=>o.settlement_review?.payment_confirmed);
+  if(!held.length)return '';
+  return `<h3>内部核账 · ${held.length} 笔</h3>
+    <section class="ref-review">
+      <p>已确认支付，无需催单。执行端立即核对结算凭证，争议款暂不计入来源。</p>
+      ${held.map(o=>`<div class="toolbar">
+        <div class="ref-code">订单 ${esc(o.order)}<br>来源 ${esc(o.source)}</div>
+        <button class="subbtn" type="button" data-review-order="${esc(o.order)}" aria-label="定位结算凭证 · ${esc(o.order)}">定位凭证</button>
+      </div>`).join('')}
+    </section>`;
+}
+
 // A missing fee is unknown. Only an explicit zero can be shown as free.
 function sourceResult(cash,net){
   const result=net==null?'待核':money(net);
@@ -408,7 +427,7 @@ function sourceCosts({source,source_cost:c}){
 }
 
 // Automatic evidence is read-only and never merged with imported examples.
-function automaticReport({as_of,sources,source_totals:totals,orders,leads,tickets,reminders,statement_sync,withdrawals=[],receipt_reviews=[]}){
+function automaticReport({as_of,sources,source_totals:totals,orders,leads,tickets,reminders,statement_sync,withdrawals=[],receipt_reviews=[],visit_reviews=[]}){
   const pending=statement_sync?.pending;
   const progress=pending?`<p class="ref-code" role="status">模拟账单 ${esc(pending.id)} · 第 ${fmt(pending.next_page)}/${fmt(pending.pages)} 页${pending.retry_at?'待自动重试':'读取中'}，已暂存 ${fmt(pending.staged)} 行。整批通过后更新归因。</p>`:
     statement_sync?.completed?`<p class="ref-code">最近核对的模拟账单 · ${esc(statement_sync.completed)}</p>`:'';
@@ -430,22 +449,32 @@ function automaticReport({as_of,sources,source_totals:totals,orders,leads,ticket
     ${adjustments(s)}
     ${sourceCosts(s)}`);
   const evidenceRows=o=>{
-    const rows=[['归因',o.proof,o.attributed_at],['支付',o.payment,o.paid_at],['审核',o.statement,o.reviewed_at],
-      ['拨款',o.payout,o.disbursed_at],['到账',o.receipt,o.received_at]];
+    const rows=[['归因',o.proof,o.attributed_at],['支付',o.payment,o.paid_at]];
+    const review=o.settlement_review;
+    if(review){
+      for(const [label,items] of [['审核',review.reviews],['拨款',review.payouts],['到账',review.receipts]]){
+        for(const item of items)rows.push([label,item.id,item.at,item.cents]);
+      }
+    }else{
+      rows.push(['审核',o.statement,o.reviewed_at],['拨款',o.payout,o.disbursed_at],['到账',o.receipt,o.received_at]);
+    }
     if(o.action_id&&o.action_id!==o.proof)rows.push(['联盟转化',o.action_id,o.attributed_at]);
     for(const item of o.refunds)rows.push(['退款',item.id,item.at,item.cents]);
     for(const item of o.reversals)rows.push(['扣回',item.id,item.at,item.cents]);
     return rows.filter(([,id])=>id).sort((a,b)=>a[2]-b[2]).map(([key,id,at,cents])=>
-      `<p>${key}凭证 ${esc(id)}${cents?' · '+money(cents):''} · ${referralDate(at)}</p>`).join('');
+      `<p>${key}凭证 ${esc(id)}${cents!=null?' · '+money(cents):''} · ${referralDate(at)}</p>`).join('');
   };
   const orderRow=o=>{
     const path=o.path==='direct'?'直接下单':o.path==='assisted'?'咨询 '+esc(o.lead):
       '路径待核'+(o.lead?' · 咨询 '+esc(o.lead):'');
     const evidence=evidenceRows(o);
+    const receipts=o.settlement_review?.receipts;
+    const inconsistent=receipts?.some(r=>r.cents!==receipts[0].cents);
     return referralRow(o.order,stamp(...(states[o.status]||states.unverified)),`
       <p>${path} · 来源 <span class="ref-code">${esc(o.source||'待核')}</span></p>
       ${o.withdrawal?`<p class="ref-code">提现批次 ${esc(o.withdrawal)}</p>`:''}
       ${o.reason?`<p class="erp-warn">${esc(o.reason)}</p>`:''}
+      ${inconsistent?'<p class="erp-warn">回单金额不一致，请逐张核对，暂不计入来源</p>':''}
       ${o.unallocated_cents?`<p class="erp-warn">争议入账 ${money(o.unallocated_cents)}，暂不计入来源或净佣金</p>`:''}
       <p>厂商订单 ${money(o.amount_cents)} · 预计佣金 ${money(o.estimated_cents)}</p>
       ${referralAmounts([['已审核',o.approved_cents],['已拨款',o.disbursed_cents],['已到账',o.received_cents],['净佣金',o.net_cents]])}
@@ -455,6 +484,7 @@ function automaticReport({as_of,sources,source_totals:totals,orders,leads,ticket
   };
   return `${progress}<p>${as_of?'模拟时间 '+referralDate(as_of)+' · ':''}各阶段金额不可相加</p>
     ${receiptReviews(receipt_reviews)}
+    ${settlementReviews(orders)}
     ${referralReminders(reminders)}
     ${withdrawals.length?`<h3>提现对账 · ${withdrawals.length} 个批次</h3>${withdrawals.map(withdrawalRow).join('')}`:''}
     <h3>来源收益 · ${sources.length} 个来源</h3>
@@ -468,7 +498,7 @@ function automaticReport({as_of,sources,source_totals:totals,orders,leads,ticket
     ${sources.map(sourceRow).join('')}
     <h3>厂商订单 · ${orders.length} 笔</h3>
     ${orders.map(orderRow).join('')}
-    ${referralContacts(leads,tickets,receipt_reviews)}`;
+    ${referralContacts(leads,tickets,receipt_reviews,visit_reviews)}`;
 }
 
 function openAutoReferrals(){

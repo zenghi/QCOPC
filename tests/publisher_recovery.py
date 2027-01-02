@@ -433,6 +433,13 @@ class PublisherRecovery(unittest.TestCase):
         h.stop()
         h.start()
         self.assertEqual(h.report(), held)
+        # A disputed payout must not turn pending publication evidence
+        # back into a customer reminder or imply a verified source.
+        payout = demo.settlement("sim-held", t)[1]
+        disputed = h.push(payout, dict(payout, payout="sim-second-payout"))
+        self.assertEqual(disputed["receipt_reviews"], [review])
+        self.assertEqual(pending(disputed), due - {"sim-lead-held"})
+        self.assertFalse(disputed["sources"] or h.receipt_calls)
         # A late contradiction must restore the original overdue reminder.
         conflict = h.push(dict(pending_payment, payment="sim-pay-change"))
         self.assertFalse(conflict["receipt_reviews"] or h.receipt_calls)

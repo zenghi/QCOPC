@@ -42,6 +42,7 @@ python3 -B tests/merchant_recovery.py
 python3 -B tests/partner_sync.py
 python3 -B tests/withdrawals.py
 python3 -B tests/source_costs.py
+python3 -B tests/settlement_conflicts.py
 python3 -B tests/auto_referrals_browser.py
 python3 -B tests/publisher_recovery.py
 python3 -B tests/receipt_browser.py
@@ -49,6 +50,7 @@ python3 -B tests/receipt_alerts.py
 python3 -B tests/receipt_review_browser.py
 python3 -B tests/withdrawals_browser.py
 python3 -B tests/source_costs_browser.py
+python3 -B tests/settlement_conflicts_browser.py
 ```
 
 演练主机的负责人可在 **工厂与仓储 → 自动转介对账 · 模拟** 查看提醒、来源收益、订单、匿名咨询和售后。展开 **查看凭证** 核对各阶段的编号和时间。页面每 5 秒读取一次，也可立即刷新。刷新不会推进模拟时间。浏览器测试模拟手机视口，主机仅监听本机回环地址。
@@ -71,7 +73,15 @@ python3 -B tests/source_costs_browser.py
 | `inquiry`、`answer` | 记录匿名咨询、答复和下一次复查时间。等待客户决定也会产生到期提醒 |
 | `ticket`、`accept`、`follow_up` | 厂商确认接手前由执行端负责。须有对应下单记录才能确认接手，接手后设置新的复查时间，凭回访凭证关闭工单 |
 
-**净佣金 = 已到账 − 已扣回 − 成本 − 税费**，全额退款后仍有成本时可为负数。缺证可补送，系统按事件时间重新核算。跨订单复用单据、同一订单有相互冲突的归因等情况转为待核，相关订单不计入来源汇总。争议入账 `unallocated_cents` 显示原到账凭证金额，需另核扣回，不能再加进净佣金。没有手工覆盖冲突凭证的入口。
+**净佣金 = 已到账 − 已扣回 − 成本 − 税费**，全额退款后仍有成本时可为负数。缺证可补送，系统按事件时间重新核算。跨订单复用单据、同一订单有相互冲突的归因等情况转为待核，相关订单不计入来源汇总。没有手工覆盖冲突凭证的入口。
+
+### 结算有争议时如何跟进
+
+同一订单出现第二个审核号、拨款号或回单号时，先核对原单、来源和支付。三者一致且已付款的订单列入 **内部核账**。点 **定位凭证** 可查看每张单据的编号、时间和金额。保留成交关联、厂商接手和回访凭证。未答咨询和未接工单仍按期提醒。原单、来源或支付凭证本身冲突时，重新复查受影响的跟进。
+
+在 `orders[].settlement_review` 中，`payment_confirmed` 表示已核实订单归因和全额支付。`reviews`、`payouts`、`receipts` 列出各阶段原始凭证。同一阶段有多张凭证时，该阶段的单号和时间字段为空。等额回单在 `unallocated_cents` 只列一次面额，异额时填 0 表示金额待核。争议款不计入实收或净佣金。涉及合并提现时，整批暂停分摊。
+
+旧版在结算冲突时曾跳过回访校验。若恢复的记录含同工单多次回访、跨工单共用凭证或回访号与订单凭证重号，`visit_reviews` 保留涉及的回访记录。售后工单显示冲突，已确认的接手仍有效，回访到期仍提醒。其余工单可正常推进。新提交的回访冲突仍会整批拒绝。
 
 ### 按来源核对一次性制作费
 
